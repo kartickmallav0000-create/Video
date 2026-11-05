@@ -1,0 +1,20 @@
+name: Nightly YouTube Upload
+
+on:
+  schedule:
+    # 19:30 UTC is exactly 1:00 AM IST
+    - cron: '30 19 * * *'
+  workflow_dispatch: 
+
+jobs:
+  trigger-upload:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Wake up the server
+        run: curl -s "https://video-6zeq.onrender.com/" > /dev/null
+        
+      - name: Wait for server boot
+        run: sleep 30
+        
+      - name: Trigger YouTube Upload API
+        run: curl -X GET "https://video-6zeq.onrender.com/upload-youtube"
