@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Drive Video Pipeline</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-slate-900 text-white min-h-screen flex items-center justify-center p-4">
+    
+    <div class="bg-slate-800/40 backdrop-blur-xl p-8 rounded-2xl shadow-2xl border border-slate-700 w-full max-w-md">
+        <h1 class="text-2xl font-bold mb-6 text-center text-cyan-400">Save Video to Drive</h1>
+        
+        <input type="text" id="videoLink" placeholder="Paste Instagram link here..." 
+            class="w-full p-3 rounded-lg bg-slate-900 border border-slate-600 focus:border-violet-500 focus:ring-1 focus:ring-violet-500 outline-none mb-6 text-slate-200 transition-all">
+        
+        <button id="saveBtn" 
+            class="w-full bg-cyan-600 hover:bg-cyan-500 text-white font-semibold py-3 rounded-lg transition-colors shadow-[0_0_15px_rgba(8,145,178,0.4)]">
+            Save Video
+        </button>
+        
+        <!-- Animated Progress Container -->
+        <div id="progressContainer" class="hidden mt-6">
+            <div class="flex justify-between text-sm font-medium text-slate-300 mb-2">
+                <span id="progressText">Initializing...</span>
+                <span id="progressPercent" class="text-cyan-400">0%</span>
+            </div>
+            <div class="w-full bg-slate-900 rounded-full h-2.5 border border-slate-700 overflow-hidden">
+                <div id="progressBar" class="bg-gradient-to-r from-cyan-500 to-violet-500 h-2.5 rounded-full transition-all duration-300 ease-out" style="width: 0%"></div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        let pollInterval;
+
+        document.getElementById('saveBtn').addEventListener('click', async () => {
+            const link = document.getElementById('videoLink').value.trim();
+            const progressContainer = document.getElementById('progressContainer');
+            const progressBar = document.getElementById('progressBar');
+            const progressText = document.getElementById('progressText');
+            const progressPercent = document.getElementById('progressPercent');
+            
+            if (!link) {
+                alert('Please enter a valid link.');
+                return;
+            }
+
+            // Reset and show progress UI
+            progressContainer.classList.remove('hidden');
+            progressBar.style.width = '5%';
+            progressBar.className = 'bg-gradient-to-r from-cyan-500 to-violet-500 h-2.5 rounded-full transition-all duration-300 ease-out';
+            progressText.textContent = 'Connecting to server...';
+            progressPercent.textContent = '5%';
+
+            try {
+                // 1. Trigger the backend to start the process
+                const response = await fetch('/send-telegram', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ link })
+                });
+
+                if (!response.ok) throw new Error("Failed to start job");
+                document.getElementById('videoLink').value = ''; // Clear input on success
+
+                // 2. Poll the server every 800ms for live progress updates
+                clearInterval(pollInterval);
+                pollInterval = setInterval(async () => {
+                    const statusRes = await fetch('/upload-status');
+                    const data = await statusRes.json();
+                    
+                    progressBar.style.width = data.progress + '%';
+                    progressPercent.textContent = data.progress + '%';
+                    progressText.textContent = data.status;
+
+                    // Stop polling if complete or failed
+                    if (data.progress >= 100 || data.status.includes('Error')) {
+                        clearInterval(pollInterval);
+                        if (data.progress >= 100) {
+                            progressBar.className = 'bg-green-500 h-2.5 rounded-full transition-all duration-300 ease-out'; // Turn green on success
+                            progressPercent.className = 'text-green-400';
+                        } else {
+                            progressBar.className = 'bg-red-500 h-2.5 rounded-full transition-all duration-300 ease-out';
+                            progressPercent.className = 'text-red-400';
+                        }
+                    }
+                }, 800);
+
+            } catch (error) {
+                progressText.textContent = 'Network error occurred.';
+                progressBar.className = 'bg-red-500 h-2.5 rounded-full transition-all duration-300 ease-out';
+            }
+        });
+    </script>
+</body>
+</html>
