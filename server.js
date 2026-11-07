@@ -238,6 +238,7 @@ client.addEventHandler(
   },
   new NewMessage({ chats: ["iggram_bot"] }),
 );
+
 // ==========================================
 // 5. EXPRESS ROUTES
 // ==========================================
@@ -283,6 +284,7 @@ app.post("/send-telegram", async (req, res) => {
     res.status(500).send("Error sending message to Telegram.");
   }
 });
+
 app.get("/upload-youtube", async (req, res) => {
   try {
     console.log("Searching for new videos in Google Drive...");
@@ -291,7 +293,7 @@ app.get("/upload-youtube", async (req, res) => {
       q: `'${process.env.GOOGLE_DRIVE_FOLDER_ID}' in parents and mimeType='video/mp4' and trashed=false`,
       fields: "files(id, name, parents)",
       orderBy: "createdTime asc",
-      pageSize: 2,
+      pageSize: 1, // Only fetch 1 video per run now
     });
 
     const files = driveRes.data.files;
@@ -303,8 +305,8 @@ app.get("/upload-youtube", async (req, res) => {
     console.log(`Found ${files.length} video(s) to upload.`);
     const uploadedFiles = [];
 
-    // Helper function to calculate exact IST publish times
-    const getPublishTime = (index) => {
+    // Helper function simplified to only schedule for 07:00 IST
+    const getPublishTime = () => {
       const now = new Date();
       const formatter = new Intl.DateTimeFormat("en-CA", {
         timeZone: "Asia/Kolkata",
@@ -314,26 +316,15 @@ app.get("/upload-youtube", async (req, res) => {
       });
       let [year, month, day] = formatter.format(now).split("-");
 
-      if (index === 0) {
-        // FIRST VIDEO: Schedule for 07:00 IST today
-        let targetDate = new Date(`${year}-${month}-${day}T07:00:00+05:30`);
-        if (targetDate < now) {
-          targetDate = new Date(now.getTime() + 30 * 60 * 1000);
-        }
-        return targetDate.toISOString();
-      } else if (index === 1) {
-        // SECOND VIDEO: Schedule for 19:00 IST today
-        let targetDate = new Date(`${year}-${month}-${day}T19:00:00+05:30`);
-        if (targetDate < now) {
-          targetDate = new Date(now.getTime() + 30 * 60 * 1000);
-        }
-        return targetDate.toISOString();
+      // Schedule for 07:00 IST today
+      let targetDate = new Date(`${year}-${month}-${day}T07:00:00+05:30`);
+      if (targetDate < now) {
+        targetDate = new Date(now.getTime() + 30 * 60 * 1000);
       }
+      return targetDate.toISOString();
     };
 
-    // Uploads ONE video. Returns true on success, false if Gemini failed
-    // (in that case the video stays in Drive, untouched).
-    const processVideo = async (video, i) => {
+    const processVideo = async (video) => {
       console.log(`\n--- Processing: ${video.name} ---`);
 
       const rawCaption = video.name.replace(".mp4", "");
@@ -350,8 +341,7 @@ app.get("/upload-youtube", async (req, res) => {
         { responseType: "stream" },
       );
 
-      // i is the video's slot number: 0 = 07:00 IST, 1 = 19:00 IST
-      const publishAtISO = getPublishTime(i);
+      const publishAtISO = getPublishTime();
       const friendlyTime = new Date(publishAtISO).toLocaleString("en-IN", {
         timeZone: "Asia/Kolkata",
       });
@@ -398,22 +388,22 @@ app.get("/upload-youtube", async (req, res) => {
       return true;
     };
 
-    // First pass: try every video, remember the ones Gemini failed on
+    // First pass
     const skipped = [];
     for (let i = 0; i < files.length; i++) {
-      const ok = await processVideo(files[i], i);
-      if (!ok) skipped.push({ video: files[i], slot: i });
+      const ok = await processVideo(files[i]);
+      if (!ok) skipped.push(files[i]);
     }
 
-    // Second pass: wait, then retry ONLY the skipped videos (same video, same slot)
+    // Second pass: retry ONLY if Gemini failed
     if (skipped.length > 0) {
       console.log(
-        `\n⏳ ${skipped.length} video(s) skipped. Waiting ${RETRY_WAIT_MINUTES} minutes, then retrying only those...`,
+        `\n⏳ ${skipped.length} video(s) skipped. Waiting ${RETRY_WAIT_MINUTES} minutes, then retrying...`,
       );
       await sleep(RETRY_WAIT_MINUTES * 60 * 1000);
 
-      for (const { video, slot } of skipped) {
-        const ok = await processVideo(video, slot);
+      for (const video of skipped) {
+        const ok = await processVideo(video);
         if (!ok) {
           console.log(
             `❌ Still failed: ${video.name}. It stays in Drive for the next run.`,
