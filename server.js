@@ -421,6 +421,22 @@ app.get("/upload-youtube", async (req, res) => {
   }
 });
 
+// Get the current count of videos waiting in the Drive folder
+app.get("/queue-count", async (req, res) => {
+  try {
+    const driveRes = await drive.files.list({
+      q: `'${process.env.GOOGLE_DRIVE_FOLDER_ID}' in parents and mimeType='video/mp4' and trashed=false`,
+      fields: "files(id)", 
+    });
+    
+    const count = driveRes.data.files ? driveRes.data.files.length : 0;
+    res.json({ count });
+  } catch (error) {
+    console.error("Error fetching queue count:", error);
+    res.status(500).json({ error: "Failed to fetch count", count: 0 });
+  }
+});
+
 app.listen(PORT, () => {
   console.log(`Server is running at http://localhost:${PORT}`);
 });
