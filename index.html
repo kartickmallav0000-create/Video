@@ -11,6 +11,12 @@
     <div class="bg-slate-800/40 backdrop-blur-xl p-8 rounded-2xl shadow-2xl border border-slate-700 w-full max-w-md">
         <h1 class="text-2xl font-bold mb-6 text-center text-cyan-400">Save Video to Drive</h1>
         
+        <!-- Queue Counter Section -->
+        <div class="mb-6 flex justify-between items-center bg-slate-900/50 p-4 rounded-xl border border-slate-600/50">
+            <span class="text-slate-300 font-medium text-sm">Videos in Queue</span>
+            <span id="queueCount" class="bg-gradient-to-r from-violet-600 to-cyan-600 text-white text-xs font-bold px-3 py-1 rounded-full animate-pulse">Loading...</span>
+        </div>
+
         <input type="text" id="videoLink" placeholder="Paste Instagram link here..." 
             class="w-full p-3 rounded-lg bg-slate-900 border border-slate-600 focus:border-violet-500 focus:ring-1 focus:ring-violet-500 outline-none mb-6 text-slate-200 transition-all">
         
@@ -33,6 +39,23 @@
 
     <script>
         let pollInterval;
+
+        // Fetch and update the queue count
+        async function updateQueueCount() {
+            const countBadge = document.getElementById('queueCount');
+            try {
+                const res = await fetch('/queue-count');
+                const data = await res.json();
+                countBadge.textContent = data.count;
+                countBadge.classList.remove('animate-pulse');
+            } catch (error) {
+                countBadge.textContent = "Error";
+                countBadge.classList.remove('animate-pulse');
+            }
+        }
+
+        // Load count as soon as the page opens
+        document.addEventListener('DOMContentLoaded', updateQueueCount);
 
         document.getElementById('saveBtn').addEventListener('click', async () => {
             const link = document.getElementById('videoLink').value.trim();
@@ -78,8 +101,11 @@
                     if (data.progress >= 100 || data.status.includes('Error')) {
                         clearInterval(pollInterval);
                         if (data.progress >= 100) {
-                            progressBar.className = 'bg-green-500 h-2.5 rounded-full transition-all duration-300 ease-out'; // Turn green on success
+                            progressBar.className = 'bg-green-500 h-2.5 rounded-full transition-all duration-300 ease-out'; 
                             progressPercent.className = 'text-green-400';
+                            
+                            // Refresh the queue count now that a new video is uploaded
+                            updateQueueCount();
                         } else {
                             progressBar.className = 'bg-red-500 h-2.5 rounded-full transition-all duration-300 ease-out';
                             progressPercent.className = 'text-red-400';
