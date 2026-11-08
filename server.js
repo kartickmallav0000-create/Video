@@ -12,14 +12,12 @@ app.use(express.json());
 const PORT = process.env.PORT || 3000;
 
 // ==========================================
-// 1. CREDENTIALS & INITIALIZATION
+// 1. CREDENTIALS
 // ==========================================
-// Telegram
 const apiId = Number(process.env.TELEGRAM_API_ID);
 const apiHash = process.env.TELEGRAM_API_HASH;
 const stringSession = new StringSession(process.env.TELEGRAM_STRING_SESSION);
 
-// Google OAuth2 (Drive & YouTube)
 const oauth2Client = new google.auth.OAuth2(
   process.env.GOOGLE_CLIENT_ID,
   process.env.GOOGLE_CLIENT_SECRET,
@@ -30,56 +28,19 @@ oauth2Client.setCredentials({ refresh_token: process.env.GOOGLE_REFRESH_TOKEN })
 const drive = google.drive({ version: "v3", auth: oauth2Client });
 const youtube = google.youtube({ version: "v3", auth: oauth2Client });
 
-// Gemini
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
-const GEMINI_MODELS = [
-  "gemini-flash-latest",
-  "gemini-flash-lite-latest",
-  "gemini-3.1-flash-lite",
-];
-
-// Global variable to track live progress
-let currentJob = { progress: 0, status: "Idle" };
 
 // ==========================================
 // 2. HELPER FUNCTIONS
 // ==========================================
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function generateWithRetry(prompt) {
-  for (const modelName of GEMINI_MODELS) {
-    const model = genAI.getGenerativeModel({ model: modelName });
-    for (let attempt = 1; attempt <= 3; attempt++) {
-      try {
-        const result = await model.generateContent(prompt);
-        return result.response.text();
-      } catch (error) {
-        console.warn(`Gemini ${modelName} failed (attempt ${attempt}/3, status ${error.status})`);
-        const retryable = error.status === 503 || error.status === 429;
-        if (!retryable) break; 
-        if (attempt < 3) await sleep(attempt * 5000);
-      }
-    }
-  }
-  throw new Error("All Gemini models failed");
-}
-
 async function generateYouTubeMetadata(rawCaption) {
   try {
-    const prompt = `
-        Write a highly engaging YouTube Shorts title and description based on this raw video caption: "${rawCaption}"
-        
-        Rules:
-        1. Title must be under 80 characters, catchy, and include emojis.
-        2. Description should be 2-3 sentences summarizing the value, followed by 5 relevant hashtags.
-        3. Do not include the word "Wealth" in the output.
-        
-        Format the response exactly like this:
-        TITLE: [Your Title]
-        DESCRIPTION: [Your Description]
-        `;
-
-    const text = await generateWithRetry(prompt);
+    const prompt = `Write a highly engaging YouTube Shorts title and description based on this raw video caption: "${rawCaption}". Rules: 1. Title under 80 chars with emojis. 2. Description 2-3 sentences + 5 hashtags. 3. No "Wealth" word. Format: TITLE: [Your Title] \n DESCRIPTION: [Your Description]`;
+    const model = genAI.getGenerativeModel({ model: "gemini-flash-latest" });
+    const result = await model.generateContent(prompt);
+    const text = result.response.text();
     
     const titleMatch = text.match(/TITLE:\s*(.*)/);
     const descMatch = text.match(/DESCRIPTION:\s*([\s\S]*)/);
@@ -90,10 +51,7 @@ async function generateYouTubeMetadata(rawCaption) {
     };
   } catch (error) {
     console.error("Gemini API Error:", error.message);
-    return {
-      title: rawCaption.substring(0, 80) || "Amazing Video 🔥",
-      description: "#shorts #trending",
-    };
+    return { title: rawCaption.substring(0, 80) || "Amazing Video 🔥", description: "#shorts #trending" };
   }
 }
 
@@ -105,16 +63,10 @@ async function waitForProcessingAndCheck(videoId) {
       const res = await youtube.videos.list({ part: "status", id: videoId });
       if (res.data.items && res.data.items.length > 0) {
         const status = res.data.items[0].status;
-        if (status.uploadStatus === "rejected" || status.uploadStatus === "failed") {
-          return { safe: false, reason: status.rejectionReason };
-        }
-        if (status.uploadStatus === "processed") {
-          return { safe: true };
-        }
+        if (status.uploadStatus === "rejected" || status.uploadStatus === "failed") return { safe: false, reason: status.rejectionReason };
+        if (status.uploadStatus === "processed") return { safe: true };
       }
-    } catch (error) {
-        // Ignore transient errors and keep polling
-    }
+    } catch (error) {}
     attempts++;
   }
   return { safe: true }; 
@@ -122,6 +74,7 @@ async function waitForProcessingAndCheck(videoId) {
 
 // Meta (IG & FB) Upload Pipeline
 async function uploadToMeta(fileId, metadata) {
+  // Use Render's default environment URL variable, or fallback
   const baseUrl = process.env.RENDER_EXTERNAL_URL || "https://video-6zeq.onrender.com";
   const videoUrl = `${baseUrl}/stream/${fileId}`;
   
@@ -130,7 +83,6 @@ async function uploadToMeta(fileId, metadata) {
   const fbId = process.env.FB_PAGE_ID;
   const caption = `${metadata.title}\n\n${metadata.description}`;
 
-  // Instagram Reel Upload
   try {
     console.log("Starting Instagram Reel upload...");
     const igInitRes = await fetch(`https://graph.facebook.com/v20.0/${igId}/media`, {
@@ -144,7 +96,7 @@ async function uploadToMeta(fileId, metadata) {
       let status = 'IN_PROGRESS';
       let attempts = 0;
       while (status !== 'FINISHED' && status !== 'ERROR' && attempts < 15) {
-        await sleep(10000); 
+        await sleep(10000); // Polling required by IG API
         const igStatusRes = await fetch(`https://graph.facebook.com/v20.0/${igInit.id}?fields=status_code&access_token=${token}`);
         const igStatus = await igStatusRes.json();
         status = igStatus.status_code || 'ERROR';
@@ -162,12 +114,11 @@ async function uploadToMeta(fileId, metadata) {
       } else {
         console.log("❌ IG processing timed out or failed.", status);
       }
+    } else {
+        console.log("❌ IG upload init failed:", igInit);
     }
-  } catch (error) { 
-      console.error("IG Error:", error.message); 
-  }
+  } catch (error) { console.error("IG Error:", error.message); }
 
-  // Facebook Reel Upload
   try {
     console.log("Starting Facebook Reel upload...");
     const fbInitRes = await fetch(`https://graph.facebook.com/v20.0/${fbId}/video_reels`, {
@@ -192,118 +143,57 @@ async function uploadToMeta(fileId, metadata) {
         const fbFinish = await fbFinishRes.json();
         if (fbFinish.success) console.log("✅ Facebook Reel published!");
       }
+    } else {
+        console.log("❌ FB upload init failed:", fbInit);
     }
-  } catch (error) { 
-      console.error("FB Error:", error.message); 
-  }
+  } catch (error) { console.error("FB Error:", error.message); }
 }
 
 // ==========================================
 // 3. TELEGRAM CLIENT SETUP
 // ==========================================
+let currentJob = { progress: 0, status: "Idle" };
+
 const client = new TelegramClient(stringSession, apiId, apiHash, {
-  connectionRetries: 10,
-  requestRetries: 10,
-  timeout: 60000,
-  useWSS: true,
+  connectionRetries: 10, requestRetries: 10, timeout: 60000, useWSS: true,
 });
 
 client.addEventHandler(async (event) => {
   const message = event.message;
-
   if (message.media) {
-    console.log("Media detected! Downloading into server memory...");
-
     let fileName = `${new Date().toLocaleDateString("en-IN").replace(/\//g, "-")}.mp4`;
     let rawCaption = message.message || "";
-
     if (rawCaption) {
-      let text = rawCaption
-        .replace(/^.*?[-—–]/s, "")
-        .replace(/Wealth/gi, "")
-        .trim()
-        .split(/\s{2,}/)[0];
-      const sanitizedTitle = text
-        .replace(/[\\/:*?"<>|]/g, "")
-        .replace(/\n/g, " ")
-        .substring(0, 240)
-        .trim();
-      if (sanitizedTitle) fileName = `${sanitizedTitle}.mp4`;
+      let text = rawCaption.replace(/^.*?[-—–]/s, "").replace(/Wealth/gi, "").trim().split(/\s{2,}/)[0];
+      const sanitized = text.replace(/[\\/:*?"<>|]/g, "").replace(/\n/g, " ").substring(0, 240).trim();
+      if (sanitized) fileName = `${sanitized}.mp4`;
     }
 
     try {
-      currentJob = { progress: 10, status: "Starting Telegram download..." };
-
-      const buffer = await client.downloadMedia(message, {
-        progressCallback: (downloaded, total) => {
-          if (total) {
-            const percent = Math.round((Number(downloaded) / Number(total)) * 40);
-            currentJob = {
-              progress: 10 + percent,
-              status: "Downloading video from Telegram...",
-            };
-          }
-        },
-      });
-
+      const buffer = await client.downloadMedia(message);
       if (buffer) {
-        currentJob = { progress: 50, status: "Preparing Google Drive upload..." };
-        console.log("Download complete. Streaming to Google Drive...");
-
         const bufferStream = new stream.PassThrough();
         bufferStream.end(buffer);
-
-        const driveResponse = await drive.files.create(
-          {
-            requestBody: {
-              name: fileName,
-              parents: [process.env.GOOGLE_DRIVE_FOLDER_ID],
-            },
-            media: {
-              mimeType: "video/mp4",
-              body: bufferStream,
-            },
-            fields: "id",
-          },
-          {
-            onUploadProgress: (evt) => {
-              const percent = Math.round((evt.bytesRead / buffer.length) * 49);
-              const uploadedMB = (evt.bytesRead / 1024 / 1024).toFixed(1);
-
-              if (percent >= 49) {
-                currentJob = {
-                  progress: 99,
-                  status: `Finalizing on Google servers... (${uploadedMB} MB)`,
-                };
-              } else {
-                currentJob = {
-                  progress: 50 + percent,
-                  status: `Streaming to Google Drive... (${uploadedMB} MB)`,
-                };
-              }
-            },
-          }
-        );
-
-        currentJob = { progress: 100, status: "✅ Saved successfully to Google Drive!" };
-        console.log(`✅ Uploaded to Google Drive! File ID: ${driveResponse.data.id}`);
+        await drive.files.create({
+          requestBody: { name: fileName, parents: [process.env.GOOGLE_DRIVE_FOLDER_ID] },
+          media: { mimeType: "video/mp4", body: bufferStream },
+          fields: "id",
+        });
+        console.log("✅ Uploaded to Google Drive!");
       }
-    } catch (error) {
-      currentJob = { progress: 0, status: "❌ Error processing pipeline." };
-      console.error("Telegram Download/Drive Upload Error:", error);
-    }
+    } catch (error) { console.error("Telegram Download Error:", error); }
   }
 }, new NewMessage({ chats: ["iggram_bot"] }));
 
 // ==========================================
 // 4. EXPRESS ROUTES
 // ==========================================
-app.get("/", (req, res) => {
-  res.sendFile(__dirname + "/index.html");
-});
-
-app.get("/upload-status", (req, res) => {
-  res.json(currentJob);
+app.get("/", (req, res) => res.sendFile(__dirname + "/index.html"));
+app.get("/upload-status", (req, res) => res.json(currentJob));
+app.post("/send-telegram", async (req, res) => {
+  if (!client.connected) await client.connect();
+  await client.sendMessage("iggram_bot", { message: req.body.link });
+  res.send("✅ Sent to bot!");
 });
 
 app.get("/queue-count", async (req, res) => {
@@ -313,29 +203,7 @@ app.get("/queue-count", async (req, res) => {
       fields: "files(id)", 
     });
     res.json({ count: driveRes.data.files ? driveRes.data.files.length : 0 });
-  } catch (error) { 
-      res.status(500).json({ count: 0 }); 
-  }
-});
-
-app.post("/send-telegram", async (req, res) => {
-  try {
-    const { link } = req.body;
-    if (!link) return res.status(400).send("No link provided.");
-
-    if (!client.connected) {
-      console.log("Client not connected yet. Connecting now...");
-      await client.connect();
-    }
-
-    currentJob = { progress: 10, status: "Sending link to Telegram bot..." };
-    await client.sendMessage("iggram_bot", { message: link });
-    res.send("✅ Sent to bot! Check the UI for Drive upload progress.");
-  } catch (error) {
-    currentJob = { progress: 0, status: "❌ Error connecting to Telegram." };
-    console.error("Telegram API Error:", error);
-    res.status(500).send("Error sending message to Telegram.");
-  }
+  } catch (error) { res.status(500).json({ count: 0 }); }
 });
 
 // Stream route for Meta to download the video on the fly
@@ -353,7 +221,6 @@ app.get("/stream/:fileId", async (req, res) => {
   }
 });
 
-// Core Upload Pipeline Route (YouTube + Meta + Folder Management)
 app.get("/upload-youtube", async (req, res) => {
   try {
     let uploadedSuccessfully = false;
@@ -362,15 +229,11 @@ app.get("/upload-youtube", async (req, res) => {
     while (!uploadedSuccessfully && videosTried < 3) {
       const driveRes = await drive.files.list({
         q: `'${process.env.GOOGLE_DRIVE_FOLDER_ID}' in parents and mimeType='video/mp4' and trashed=false`,
-        fields: "files(id, name, parents)", 
-        orderBy: "createdTime asc", 
-        pageSize: 1,
+        fields: "files(id, name, parents)", orderBy: "createdTime asc", pageSize: 1,
       });
 
       const files = driveRes.data.files;
-      if (!files || files.length === 0) {
-          return res.send("No videos left in queue.");
-      }
+      if (!files || files.length === 0) return res.send("No videos left in queue.");
 
       const video = files[0];
       videosTried++;
@@ -378,38 +241,19 @@ app.get("/upload-youtube", async (req, res) => {
       const rawCaption = video.name.replace(".mp4", "");
       const ytMetadata = await generateYouTubeMetadata(rawCaption);
       
-      const fileStream = await drive.files.get(
-          { fileId: video.id, alt: "media" }, 
-          { responseType: "stream" }
-      );
+      const fileStream = await drive.files.get({ fileId: video.id, alt: "media" }, { responseType: "stream" });
 
       const now = new Date();
-      const formatter = new Intl.DateTimeFormat("en-CA", { 
-          timeZone: "Asia/Kolkata", 
-          year: "numeric", 
-          month: "2-digit", 
-          day: "2-digit" 
-      });
+      const formatter = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit", day: "2-digit" });
       let [year, month, day] = formatter.format(now).split("-");
       let targetDate = new Date(`${year}-${month}-${day}T07:00:00+05:30`);
-      
-      if (targetDate < now) {
-          targetDate = new Date(now.getTime() + 30 * 60 * 1000);
-      }
+      if (targetDate < now) targetDate = new Date(now.getTime() + 30 * 60 * 1000);
 
       const ytResponse = await youtube.videos.insert({
         part: "snippet,status",
         requestBody: {
-          snippet: { 
-              title: ytMetadata.title, 
-              description: ytMetadata.description, 
-              categoryId: "22" 
-          },
-          status: { 
-              privacyStatus: "private", 
-              publishAt: targetDate.toISOString(), 
-              selfDeclaredMadeForKids: false 
-          },
+          snippet: { title: ytMetadata.title, description: ytMetadata.description, categoryId: "22" },
+          status: { privacyStatus: "private", publishAt: targetDate.toISOString(), selfDeclaredMadeForKids: false },
         },
         media: { body: fileStream.data },
       });
@@ -428,12 +272,10 @@ app.get("/upload-youtube", async (req, res) => {
           removeParents: previousParents,
           fields: "id, parents",
         });
-        
-        // Loop continues to try the next video in the queue
       } else {
         console.log("✅ Passed YouTube checks! Now pushing to Meta...");
         
-        // Push to IG & FB
+        // PUSH TO IG & FB
         await uploadToMeta(video.id, ytMetadata);
 
         console.log("Moving file to Uploaded folder...");
@@ -448,11 +290,7 @@ app.get("/upload-youtube", async (req, res) => {
         return res.send(`✅ Success! Uploaded to YT, FB, and IG: ${video.name}`);
       }
     }
-    
-    if (!uploadedSuccessfully) {
-        res.send("Finished running. Could not complete a successful upload after 3 attempts.");
-    }
-    
+    res.send("Finished running. Could not complete a successful upload.");
   } catch (error) {
     console.error("Pipeline Error:", error);
     res.status(500).send("Error uploading.");
