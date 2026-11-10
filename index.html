@@ -1,123 +1,408 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Drive Video Pipeline</title>
-    <script src="https://cdn.tailwindcss.com"></script>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0f172a">
+  <title>Drive Video Pipeline</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+
+    :root {
+      --bg: #0f172a;
+      --card: rgba(30, 41, 59, 0.85);
+      --border: #334155;
+      --field: #0b1220;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --cyan: #22d3ee;
+      --cyan-btn: #0891b2;
+      --cyan-btn-hover: #06b6d4;
+      --violet: #8b5cf6;
+      --green: #22c55e;
+      --red: #ef4444;
+    }
+
+    html { -webkit-text-size-adjust: 100%; }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      min-height: 100dvh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right))
+               max(16px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      line-height: 1.5;
+    }
+
+    .card {
+      width: 100%;
+      max-width: 28rem;
+      padding: 2rem;
+      border: 1px solid var(--border);
+      border-radius: 1rem;
+      background: rgba(30, 41, 59, 0.9);
+      box-shadow: 0 20px 40px rgba(0, 0, 0, 0.45);
+    }
+    @supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+      .card {
+        background: var(--card);
+        -webkit-backdrop-filter: blur(16px);
+        backdrop-filter: blur(16px);
+      }
+    }
+
+    h1 {
+      margin: 0 0 1.5rem;
+      text-align: center;
+      font-size: 1.5rem;
+      line-height: 1.25;
+      color: var(--cyan);
+    }
+
+    label { display: block; margin-bottom: 0.5rem; font-size: 0.875rem; color: var(--muted); }
+
+    input[type="url"] {
+      width: 100%;
+      padding: 0.75rem;
+      margin-bottom: 1.25rem;
+      border: 1px solid #475569;
+      border-radius: 0.5rem;
+      background: var(--field);
+      color: var(--text);
+      font: inherit;
+      font-size: 16px; /* prevents iOS Safari from zooming on focus */
+      outline: none;
+      transition: border-color 0.15s, box-shadow 0.15s;
+    }
+    input[type="url"]::placeholder { color: #64748b; }
+    input[type="url"]:focus { border-color: var(--violet); box-shadow: 0 0 0 1px var(--violet); }
+    input[type="url"]:disabled { opacity: 0.6; }
+
+    button { font: inherit; cursor: pointer; }
+
+    .primary {
+      width: 100%;
+      padding: 0.75rem;
+      border: 0;
+      border-radius: 0.5rem;
+      background: var(--cyan-btn);
+      color: #fff;
+      font-weight: 600;
+      box-shadow: 0 0 15px rgba(8, 145, 178, 0.4);
+      transition: background-color 0.15s, opacity 0.15s;
+    }
+    .primary:hover:not(:disabled) { background: var(--cyan-btn-hover); }
+    .primary:disabled { opacity: 0.55; cursor: not-allowed; }
+
+    :is(button, input):focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
+
+    .progress { margin-top: 1.5rem; }
+    .progress-head {
+      display: flex;
+      justify-content: space-between;
+      gap: 1rem;
+      margin-bottom: 0.5rem;
+      font-size: 0.875rem;
+      font-weight: 500;
+      color: #cbd5e1;
+    }
+    #progressText { overflow-wrap: anywhere; }
+    #progressPercent { flex-shrink: 0; color: var(--cyan); font-variant-numeric: tabular-nums; }
+
+    .track {
+      width: 100%;
+      height: 0.625rem;
+      overflow: hidden;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      background: var(--field);
+    }
+    .bar {
+      width: 0;
+      height: 100%;
+      border-radius: 999px;
+      background: linear-gradient(to right, #06b6d4, var(--violet));
+      transition: width 0.3s ease-out;
+    }
+
+    .progress[data-state="success"] .bar { background: var(--green); }
+    .progress[data-state="success"] #progressPercent { color: #4ade80; }
+    .progress[data-state="error"] .bar { background: var(--red); }
+    .progress[data-state="error"] #progressPercent { color: #f87171; }
+
+    .message { margin: 0.75rem 0 0; font-size: 0.875rem; color: #f87171; overflow-wrap: anywhere; }
+
+    .footer {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 1rem;
+      margin-top: 1.5rem;
+      font-size: 0.8125rem;
+      color: var(--muted);
+    }
+    .link-btn { padding: 0.25rem 0; border: 0; background: none; color: var(--muted); text-decoration: underline; }
+    .link-btn:hover { color: var(--text); }
+
+    @media (max-width: 380px) { .card { padding: 1.25rem; } }
+    @media (prefers-reduced-motion: reduce) {
+      * { transition: none !important; }
+    }
+  </style>
 </head>
-<body class="bg-slate-900 text-white min-h-screen flex items-center justify-center p-4">
-    
-    <div class="bg-slate-800/40 backdrop-blur-xl p-8 rounded-2xl shadow-2xl border border-slate-700 w-full max-w-md">
-        <h1 class="text-2xl font-bold mb-6 text-center text-cyan-400">Save Video to Drive</h1>
-        
-        <!-- Queue Counter Section -->
-        <div class="mb-6 flex justify-between items-center bg-slate-900/50 p-4 rounded-xl border border-slate-600/50">
-            <span class="text-slate-300 font-medium text-sm">Videos in Queue</span>
-            <span id="queueCount" class="bg-gradient-to-r from-violet-600 to-cyan-600 text-white text-xs font-bold px-3 py-1 rounded-full animate-pulse">Loading...</span>
-        </div>
+<body>
+  <main class="card">
+    <h1>Save video to Drive</h1>
 
-        <input type="text" id="videoLink" placeholder="Paste Instagram link here..." 
-            class="w-full p-3 rounded-lg bg-slate-900 border border-slate-600 focus:border-violet-500 focus:ring-1 focus:ring-violet-500 outline-none mb-6 text-slate-200 transition-all">
-        
-        <button id="saveBtn" 
-            class="w-full bg-cyan-600 hover:bg-cyan-500 text-white font-semibold py-3 rounded-lg transition-colors shadow-[0_0_15px_rgba(8,145,178,0.4)]">
-            Save Video
-        </button>
-        
-        <!-- Animated Progress Container -->
-        <div id="progressContainer" class="hidden mt-6">
-            <div class="flex justify-between text-sm font-medium text-slate-300 mb-2">
-                <span id="progressText">Initializing...</span>
-                <span id="progressPercent" class="text-cyan-400">0%</span>
-            </div>
-            <div class="w-full bg-slate-900 rounded-full h-2.5 border border-slate-700 overflow-hidden">
-                <div id="progressBar" class="bg-gradient-to-r from-cyan-500 to-violet-500 h-2.5 rounded-full transition-all duration-300 ease-out" style="width: 0%"></div>
-            </div>
-        </div>
+    <form id="saveForm" novalidate>
+      <label for="videoLink">Instagram link</label>
+      <input type="url" id="videoLink" name="link" placeholder="Paste Instagram link here..."
+             inputmode="url" autocomplete="off" autocapitalize="none" spellcheck="false" required>
+      <button type="submit" id="saveBtn" class="primary">Save video</button>
+    </form>
+
+    <section id="progress" class="progress" data-state="working" hidden>
+      <div class="progress-head">
+        <span id="progressText" role="status" aria-live="polite">Starting...</span>
+        <span id="progressPercent">0%</span>
+      </div>
+      <div class="track" role="progressbar" aria-label="Upload progress"
+           aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="track">
+        <div class="bar" id="bar"></div>
+      </div>
+      <p id="message" class="message" role="alert" hidden></p>
+    </section>
+
+    <div class="footer">
+      <span id="queueCount" hidden></span>
+      <button type="button" id="changeKey" class="link-btn">Change API key</button>
     </div>
+  </main>
 
-    <script>
-        let pollInterval;
+  <script>
+    (function () {
+      'use strict';
 
-        // Fetch and update the queue count
-        async function updateQueueCount() {
-            const countBadge = document.getElementById('queueCount');
-            try {
-                const res = await fetch('/queue-count');
-                const data = await res.json();
-                countBadge.textContent = data.count;
-                countBadge.classList.remove('animate-pulse');
-            } catch (error) {
-                countBadge.textContent = "Error";
-                countBadge.classList.remove('animate-pulse');
+      var POLL_MS = 800;
+      var STALL_MS = 4 * 60 * 1000;   // give up if nothing changes for 4 minutes
+      var MAX_POLL_FAILURES = 5;      // consecutive network failures before giving up
+      var KEY_NAME = 'apiKey';
+
+      var form = document.getElementById('saveForm');
+      var input = document.getElementById('videoLink');
+      var saveBtn = document.getElementById('saveBtn');
+      var progress = document.getElementById('progress');
+      var bar = document.getElementById('bar');
+      var track = document.getElementById('track');
+      var progressText = document.getElementById('progressText');
+      var progressPercent = document.getElementById('progressPercent');
+      var message = document.getElementById('message');
+      var queueCount = document.getElementById('queueCount');
+      var changeKeyBtn = document.getElementById('changeKey');
+
+      var memoryKey = '';
+      var pollTimer = null;
+      var pollRun = 0;
+
+      // ---------- API key (stored locally; works even if storage is blocked) ----------
+      function getKey() {
+        try { return localStorage.getItem(KEY_NAME) || memoryKey; } catch (e) { return memoryKey; }
+      }
+      function setKey(value) {
+        memoryKey = value || '';
+        try {
+          if (value) localStorage.setItem(KEY_NAME, value);
+          else localStorage.removeItem(KEY_NAME);
+        } catch (e) { /* storage unavailable (private mode) - keep in memory only */ }
+      }
+      function askForKey() {
+        var value = window.prompt('Enter your API key');
+        value = value ? value.trim() : '';
+        if (value) setKey(value);
+        return value;
+      }
+
+      // ---------- UI helpers ----------
+      function setBusy(busy) {
+        saveBtn.disabled = busy;
+        input.disabled = busy;
+        saveBtn.textContent = busy ? 'Working...' : 'Save video';
+      }
+
+      function render(percent, text, state) {
+        var p = Math.max(0, Math.min(100, Math.round(Number(percent) || 0)));
+        progress.hidden = false;
+        progress.setAttribute('data-state', state || 'working');
+        bar.style.width = p + '%';
+        track.setAttribute('aria-valuenow', String(p));
+        progressPercent.textContent = p + '%';
+        progressText.textContent = text;
+      }
+
+      function showError(text) {
+        message.textContent = text;
+        message.hidden = !text;
+      }
+
+      function isValidLink(value) {
+        try {
+          var u = new URL(value);
+          return u.protocol === 'http:' || u.protocol === 'https:';
+        } catch (e) {
+          return false;
+        }
+      }
+
+      function stopPolling() {
+        pollRun++;
+        if (pollTimer) clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+
+      function finish(state, text, percent) {
+        stopPolling();
+        render(percent, text, state);
+        showError(state === 'error' ? text : '');
+        setBusy(false);
+        if (state === 'success') input.focus();
+        loadQueueCount();
+      }
+
+      // ---------- Queue counter ----------
+      function loadQueueCount() {
+        fetch('/queue-count', { cache: 'no-store' })
+          .then(function (r) { return r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status)); })
+          .then(function (d) {
+            if (typeof d.count === 'number') {
+              queueCount.textContent = d.count === 1 ? '1 video in queue' : d.count + ' videos in queue';
+              queueCount.hidden = false;
             }
+          })
+          .catch(function () { queueCount.hidden = true; });
+      }
+
+      // ---------- Server calls ----------
+      function sendLink(link, key) {
+        return fetch('/send-telegram', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-api-key': key },
+          body: JSON.stringify({ link: link })
+        });
+      }
+
+      function startPolling() {
+        stopPolling();
+        var run = pollRun;
+        var lastSignature = '';
+        var lastChange = Date.now();
+        var failures = 0;
+
+        function tick() {
+          if (run !== pollRun) return; // a newer job (or finish) cancelled this loop
+
+          fetch('/upload-status', { cache: 'no-store' })
+            .then(function (r) { return r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status)); })
+            .then(function (data) {
+              if (run !== pollRun) return;
+              failures = 0;
+
+              var percent = Number(data.progress) || 0;
+              var status = String(data.status || '');
+              var signature = percent + '|' + status;
+              if (signature !== lastSignature) { lastSignature = signature; lastChange = Date.now(); }
+
+              // Check errors FIRST: the server reports failures with progress 100
+              if (/error/i.test(status)) return finish('error', status, percent);
+              if (percent >= 100) return finish('success', status || 'Saved to Drive!', 100);
+
+              render(percent, status || 'Working...', 'working');
+
+              if (Date.now() - lastChange > STALL_MS) {
+                return finish('error', 'Timed out waiting for the bot. Check the link and try again.', percent);
+              }
+              pollTimer = setTimeout(tick, POLL_MS);
+            })
+            .catch(function () {
+              if (run !== pollRun) return;
+              failures++;
+              if (failures >= MAX_POLL_FAILURES) {
+                return finish('error', 'Lost connection to the server. Refresh the page to check the queue.', 0);
+              }
+              pollTimer = setTimeout(tick, POLL_MS * 2);
+            });
+        }
+        tick();
+      }
+
+      // ---------- Submit ----------
+      form.addEventListener('submit', async function (event) {
+        event.preventDefault();
+        var link = input.value.trim();
+
+        if (!isValidLink(link)) {
+          progress.hidden = false;
+          render(0, 'Enter a link that starts with http:// or https://', 'error');
+          showError('Enter a link that starts with http:// or https://');
+          input.focus();
+          return;
         }
 
-        // Load count as soon as the page opens
-        document.addEventListener('DOMContentLoaded', updateQueueCount);
+        var key = getKey() || askForKey();
+        if (!key) {
+          render(0, 'An API key is required.', 'error');
+          showError('An API key is required.');
+          return;
+        }
 
-        document.getElementById('saveBtn').addEventListener('click', async () => {
-            const link = document.getElementById('videoLink').value.trim();
-            const progressContainer = document.getElementById('progressContainer');
-            const progressBar = document.getElementById('progressBar');
-            const progressText = document.getElementById('progressText');
-            const progressPercent = document.getElementById('progressPercent');
-            
-            if (!link) {
-                alert('Please enter a valid link.');
-                return;
+        stopPolling();
+        showError('');
+        setBusy(true);
+        render(5, 'Connecting to server...', 'working');
+
+        try {
+          var response = await sendLink(link, key);
+
+          if (response.status === 401) {          // wrong or missing key: ask once more
+            setKey('');
+            key = askForKey();
+            if (!key) return finish('error', 'An API key is required.', 0);
+            response = await sendLink(link, key);
+            if (response.status === 401) {
+              setKey('');
+              return finish('error', 'That API key was not accepted.', 0);
             }
+          }
 
-            // Reset and show progress UI
-            progressContainer.classList.remove('hidden');
-            progressBar.style.width = '5%';
-            progressBar.className = 'bg-gradient-to-r from-cyan-500 to-violet-500 h-2.5 rounded-full transition-all duration-300 ease-out';
-            progressText.textContent = 'Connecting to server...';
-            progressPercent.textContent = '5%';
+          if (!response.ok) {
+            var detail = '';
+            try { detail = (await response.text()).trim(); } catch (e) { /* ignore */ }
+            return finish('error', detail ? detail.slice(0, 200) : 'Failed to start the job (HTTP ' + response.status + ').', 0);
+          }
 
-            try {
-                // 1. Trigger the backend to start the process
-                const response = await fetch('/send-telegram', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ link })
-                });
+          input.value = '';
+          render(5, 'Requesting video from bot...', 'working');
+          startPolling();
+        } catch (error) {
+          finish('error', 'Network error. Check your connection and try again.', 0);
+        }
+      });
 
-                if (!response.ok) throw new Error("Failed to start job");
-                document.getElementById('videoLink').value = ''; // Clear input on success
+      changeKeyBtn.addEventListener('click', function () {
+        var key = askForKey();
+        if (!key && getKey()) return;             // cancelled: keep the current key
+        if (!key) setKey('');
+      });
 
-                // 2. Poll the server every 800ms for live progress updates
-                clearInterval(pollInterval);
-                pollInterval = setInterval(async () => {
-                    const statusRes = await fetch('/upload-status');
-                    const data = await statusRes.json();
-                    
-                    progressBar.style.width = data.progress + '%';
-                    progressPercent.textContent = data.progress + '%';
-                    progressText.textContent = data.status;
-
-                    // Stop polling if complete or failed
-                    if (data.progress >= 100 || data.status.includes('Error')) {
-                        clearInterval(pollInterval);
-                        if (data.progress >= 100) {
-                            progressBar.className = 'bg-green-500 h-2.5 rounded-full transition-all duration-300 ease-out'; 
-                            progressPercent.className = 'text-green-400';
-                            
-                            // Refresh the queue count now that a new video is uploaded
-                            updateQueueCount();
-                        } else {
-                            progressBar.className = 'bg-red-500 h-2.5 rounded-full transition-all duration-300 ease-out';
-                            progressPercent.className = 'text-red-400';
-                        }
-                    }
-                }, 800);
-
-            } catch (error) {
-                progressText.textContent = 'Network error occurred.';
-                progressBar.className = 'bg-red-500 h-2.5 rounded-full transition-all duration-300 ease-out';
-            }
-        });
-    </script>
+      loadQueueCount();
+    })();
+  </script>
 </body>
 </html>
