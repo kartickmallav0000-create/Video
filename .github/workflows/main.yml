@@ -2,19 +2,74 @@ name: Nightly YouTube Upload
 
 on:
   schedule:
-    # 19:30 UTC is exactly 1:00 AM IST
+    # 19:30 UTC is exactly 1:00 AM IST (GitHub may start it a few minutes late)
     - cron: '30 19 * * *'
-  workflow_dispatch: 
+  workflow_dispatch:
+
+# Never let two nightly runs overlap
+concurrency:
+  group: nightly-youtube-upload
+  cancel-in-progress: false
 
 jobs:
   trigger-upload:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      BASE_URL: https://video-6zeq.onrender.com
+      API_SECRET: ${{ secrets.API_SECRET }}   # Repo Settings > Secrets and variables > Actions
     steps:
       - name: Wake up the server
-        run: curl -s "https://video-6zeq.onrender.com/" > /dev/null
-        
-      - name: Wait for server boot
-        run: sleep 30
-        
-      - name: Trigger YouTube Upload API
-        run: curl -X GET "https://video-6zeq.onrender.com/upload-youtube"
+        run: |
+          for i in $(seq 1 18); do
+            if curl -fsS --max-time 30 "$BASE_URL/health" > /dev/null; then
+              echo "Server is up"
+              exit 0
+            fi
+            echo "Waiting for server (attempt $i/18)..."
+            sleep 10
+          done
+          echo "Server did not wake up in time"
+          exit 1
+
+      - name: Trigger YouTube upload
+        run: |
+          code=$(curl -sS --max-time 60 -o response.json -w "%{http_code}" \
+            -H "x-api-key: $API_SECRET" "$BASE_URL/upload-youtube")
+          cat response.json; echo
+          # 202 = started, 409 = a run is already in progress (fine, we just watch it)
+          if [ "$code" != "202" ] && [ "$code" != "409" ]; then
+            echo "Trigger failed (HTTP $code)"
+            exit 1
+          fi
+
+      - name: Wait for the run to finish
+        run: |
+          unknown=0
+          for i in $(seq 1 80); do
+            body=$(curl -sS --max-time 30 -H "x-api-key: $API_SECRET" \
+              "$BASE_URL/upload-youtube/status" 2>/dev/null || true)
+            state=$(printf '%s' "$body" | jq -r '.state // "unknown"' 2>/dev/null || true)
+            running=$(printf '%s' "$body" | jq -r '.running // false' 2>/dev/null || true)
+            state=${state:-unknown}
+
+            if [ "$state" = "unknown" ]; then
+              unknown=$((unknown + 1))
+              echo "Status unavailable ($unknown/10)..."
+              if [ "$unknown" -ge 10 ]; then echo "Lost contact with the server"; exit 1; fi
+            elif [ "$state" = "never" ]; then
+              echo "Server restarted and the run was lost"
+              exit 1
+            elif [ "$running" = "false" ]; then
+              echo "---- Result ----"
+              printf '%s' "$body" | jq -r '.result'
+              [ "$state" = "error" ] && exit 1
+              exit 0
+            else
+              unknown=0
+              echo "Still running... ($i)"
+            fi
+            sleep 30
+          done
+          echo "Timed out waiting for the run to finish"
+          exit 1
