@@ -7,7 +7,10 @@ const fs = require("fs");
 const { TelegramClient } = require("telegram");
 const { StringSession } = require("telegram/sessions");
 const { NewMessage } = require("telegram/events");
-const { google } = require("googleapis");
+// Small packages instead of the huge "googleapis" bundle (~80 MB less RAM at startup)
+const { OAuth2Client } = require("google-auth-library");
+const { drive: googleDrive } = require("@googleapis/drive");
+const { youtube: googleYoutube } = require("@googleapis/youtube");
 const { GoogleGenerativeAI } = require("@google/generative-ai");
 const ffmpeg = require("fluent-ffmpeg");
 const ffmpegPath = require("ffmpeg-static");
@@ -102,7 +105,7 @@ const apiHash = process.env.TELEGRAM_API_HASH;
 const stringSession = new StringSession(process.env.TELEGRAM_STRING_SESSION);
 
 function makeOAuth(clientId, clientSecret, refreshToken) {
-  const c = new google.auth.OAuth2(clientId, clientSecret, "https://developers.google.com/oauthplayground");
+  const c = new OAuth2Client(clientId, clientSecret, "https://developers.google.com/oauthplayground");
   c.setCredentials({ refresh_token: refreshToken });
   return c;
 }
@@ -120,9 +123,9 @@ const oauth2 = makeOAuth(
   process.env.GOOGLE_REFRESH_TOKEN_2
 );
 
-const drive = google.drive({ version: "v3", auth: oauth1 });
-const youtube = google.youtube({ version: "v3", auth: oauth1 });
-const youtube2 = google.youtube({ version: "v3", auth: oauth2 });
+const drive = googleDrive({ version: "v3", auth: oauth1 });
+const youtube = googleYoutube({ version: "v3", auth: oauth1 });
+const youtube2 = googleYoutube({ version: "v3", auth: oauth2 });
 
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
 
@@ -188,6 +191,11 @@ function describeError(err) {
     err?.message ||
     String(err)
   );
+}
+
+function logMem(label) {
+  const mb = Math.round(process.memoryUsage().rss / 1048576);
+  console.log(`📈 Memory: ${mb} MB (${label})`);
 }
 
 function cleanText(s) {
@@ -335,7 +343,7 @@ async function generateAllMetadata(rawCaption, imagePath) {
     const imagePart = {
       inlineData: {
         data: fs.readFileSync(imagePath).toString("base64"),
-        mimeType: "image/png",
+        mimeType: "image/jpeg",
       },
     };
 
@@ -386,7 +394,7 @@ function extractFrames(videoPath, baseName, timestamps) {
       .on("filenames", (names) => names.forEach((n) => files.push(path.join(TMP_DIR, n))))
       .on("end", () => resolve(files))
       .on("error", reject)
-      .screenshots({ timestamps, filename: `${baseName}_%i.png`, folder: TMP_DIR });
+      .screenshots({ timestamps, filename: `${baseName}_%i.jpg`, folder: TMP_DIR, size: "?x720" });
   });
 }
 
@@ -422,7 +430,7 @@ Caption: "${rawCaption}"`;
   const parts = [
     prompt,
     ...framePaths.map((p) => ({
-      inlineData: { data: fs.readFileSync(p).toString("base64"), mimeType: "image/png" },
+      inlineData: { data: fs.readFileSync(p).toString("base64"), mimeType: "image/jpeg" },
     })),
   ];
 
@@ -683,7 +691,7 @@ async function moveVideo(video, destFolderId) {
 
 async function processVideo(video) {
   const videoPath = tempPath(video.id, ".mp4");
-  const imagePath = tempPath(video.id, ".png");
+  const imagePath = tempPath(video.id, ".jpg");
   const uploads = []; // YouTube videos created in this attempt: { client, id }
   let committed = false;
   let screenFrames = []; // extra frames used by the safety filter (deleted in `finally`)
@@ -701,10 +709,11 @@ async function processVideo(video) {
       fileStream.data.pipe(dest);
     });
 
+    logMem("after Drive download");
     console.log("Extracting video frame for Gemini...");
     await new Promise((resolve, reject) => {
       ffmpeg(videoPath)
-        .screenshots({ timestamps: ["50%"], filename: path.basename(imagePath), folder: TMP_DIR })
+        .screenshots({ timestamps: ["50%"], filename: path.basename(imagePath), folder: TMP_DIR, size: "?x720" })
         .on("end", resolve)
         .on("error", reject);
     });
@@ -717,6 +726,7 @@ async function processVideo(video) {
       console.log("Screening video against YouTube Community Guidelines...");
       screenFrames = await extractFrames(videoPath, `${TEMP_PREFIX}${video.id}_s`, ["10%", "35%", "60%", "85%"]);
       const screen = await screenVideo(screenFrames, rawCaption);
+      logMem("after safety screening");
       console.log(`Safety verdict: ${screen.verdict} [${screen.categories.join(", ") || "-"}] ${screen.reason}`);
 
       if (screen.verdict === "block" || (SAFETY_STRICT && screen.verdict === "review")) {
@@ -737,21 +747,23 @@ async function processVideo(video) {
 
     const publishAt = nextPublishDate();
 
-    console.log(`Uploading to both YouTube channels in parallel (publish at ${publishAt.toISOString()})...`);
-    const [r1, r2] = await Promise.allSettled([
-      insertVideo(youtube, allMetadata.yt1, videoPath, publishAt),
-      insertVideo(youtube2, allMetadata.yt2, videoPath, publishAt),
-    ]);
-    if (r1.status === "fulfilled") uploads.push({ client: youtube, id: r1.value.data.id });
-    if (r2.status === "fulfilled") uploads.push({ client: youtube2, id: r2.value.data.id });
+    // One upload at a time: two parallel uploads roughly double peak memory, which crashes a 512 MB instance
+    console.log(`Uploading to YouTube channel 1 (publish at ${publishAt.toISOString()})...`);
+    try {
+      const r1 = await insertVideo(youtube, allMetadata.yt1, videoPath, publishAt);
+      uploads.push({ client: youtube, id: r1.data.id });
+      logMem("after YouTube upload 1");
 
-    if (r1.status === "rejected" || r2.status === "rejected") {
-      if (r1.status === "rejected") console.error("❌ YT1 upload failed:", describeError(r1.reason));
-      if (r2.status === "rejected") console.error("❌ YT2 upload failed:", describeError(r2.reason));
-      // Roll back the channel that succeeded so a retry doesn't create a duplicate there
+      console.log("Uploading to YouTube channel 2...");
+      const r2 = await insertVideo(youtube2, allMetadata.yt2, videoPath, publishAt);
+      uploads.push({ client: youtube2, id: r2.data.id });
+      logMem("after YouTube upload 2");
+    } catch (err) {
+      console.error(`❌ YouTube upload failed: ${describeError(err)}`);
+      // Roll back whatever was already uploaded so a retry doesn't create a duplicate
       await cleanupUploads(uploads);
       uploads.length = 0;
-      throw r1.status === "rejected" ? r1.reason : r2.reason;
+      throw err;
     }
 
     console.log("Checking both channels for processing & copyright status...");
@@ -1061,5 +1073,6 @@ cleanupStaleTempFiles();
 app.listen(PORT, () => {
   console.log(`Server is running at http://localhost:${PORT}`);
   console.log(`Meta: Instagram ${IG_ENABLED ? "on" : "off"}, Facebook ${FB_ENABLED ? "on" : "off"}`);
+  logMem("startup");
   connectTelegram(); // connect at startup so the message handler works without hitting /send-telegram first
 });
