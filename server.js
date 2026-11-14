@@ -530,8 +530,8 @@ async function cleanupUploads(uploads) {
  * Returns { safe, verified, reason }. verified=false means we timed out without a final answer.
  */
 async function waitForProcessingAndCheck(videoId, ytClient) {
-  for (let attempt = 0; attempt < 10; attempt++) {
-    await sleep(30000);
+  for (let attempt = 0; attempt < 11; attempt++) {
+    if (attempt > 0) await sleep(30000);
     try {
       const res = await ytClient.videos.list({ part: "status", id: videoId });
       const item = res.data.items && res.data.items[0];
@@ -637,15 +637,28 @@ function summarize(label, settled) {
   return { label, ok: false, detail };
 }
 
-/** Never throws. Returns [{label, ok, detail}] so the caller can report real outcomes. */
-async function uploadToMeta(fileId, metadata) {
+/**
+ * Never throws. Returns [{label, ok, detail}] so the caller can report real outcomes.
+ * `done` = ids already posted in an earlier (interrupted) run -> those platforms are skipped.
+ * `onSuccess(key, id)` is called right after each successful post so the progress is saved immediately.
+ */
+async function uploadToMeta(fileId, metadata, done = {}, onSuccess = async () => {}) {
   const videoUrl = buildStreamUrl(fileId);
   const caption = `${metadata.title}\n\n${metadata.description}`;
   const skipped = (what) => Promise.reject(new Error(`${what} not configured`));
+  const already = (id) => Promise.resolve(`already posted (${id})`);
+  const record = (key) => async (id) => {
+    try {
+      await onSuccess(key, id);
+    } catch (e) {
+      console.error(`⚠️ Posted to ${key.toUpperCase()} but could not save progress: ${e.message}`);
+    }
+    return id;
+  };
 
   const [ig, fb] = await Promise.allSettled([
-    IG_ENABLED ? uploadToInstagram(videoUrl, caption) : skipped("Instagram"),
-    FB_ENABLED ? uploadToFacebook(videoUrl, caption) : skipped("Facebook"),
+    done.ig ? already(done.ig) : IG_ENABLED ? uploadToInstagram(videoUrl, caption).then(record("ig")) : skipped("Instagram"),
+    done.fb ? already(done.fb) : FB_ENABLED ? uploadToFacebook(videoUrl, caption).then(record("fb")) : skipped("Facebook"),
   ]);
   return [summarize("Instagram", ig), summarize("Facebook", fb)];
 }
@@ -658,7 +671,7 @@ const SOURCE_QUERY = `'${process.env.GOOGLE_DRIVE_FOLDER_ID}' in parents and mim
 async function pickNextVideo() {
   const res = await drive.files.list({
     q: SOURCE_QUERY,
-    fields: "files(id, name, parents)",
+    fields: "files(id, name, parents, appProperties)",
     orderBy: "createdTime asc",
     pageSize: 25,
   });
@@ -689,15 +702,62 @@ async function moveVideo(video, destFolderId) {
   return false;
 }
 
+/** Saves progress ON the Drive file (appProperties). A null value clears that key. Retries, then throws. */
+async function saveState(video, patch) {
+  let lastErr;
+  for (let i = 1; i <= 3; i++) {
+    try {
+      await drive.files.update({ fileId: video.id, requestBody: { appProperties: patch }, fields: "id" });
+      const next = { ...(video.appProperties || {}) };
+      for (const [k, v] of Object.entries(patch)) {
+        if (v === null) delete next[k];
+        else next[k] = String(v);
+      }
+      video.appProperties = next;
+      return;
+    } catch (e) {
+      lastErr = e;
+      console.error(`⚠️ Could not save progress (attempt ${i}/3): ${e.message}`);
+      await sleep(1500 * i);
+    }
+  }
+  throw lastErr;
+}
+
 async function processVideo(video) {
   const videoPath = tempPath(video.id, ".mp4");
   const imagePath = tempPath(video.id, ".jpg");
-  const uploads = []; // YouTube videos created in this attempt: { client, id }
-  let committed = false;
   let screenFrames = []; // extra frames used by the safety filter (deleted in `finally`)
+
+  // Progress lives on the Drive file itself, so it survives crashes, restarts and Render memory kills.
+  // A re-run RESUMES (skipping anything already posted) instead of uploading the same video again.
+  const saved = video.appProperties || {};
+  const resuming = Boolean(saved.yt1 || saved.yt2 || saved.ig || saved.fb);
+  let yt1Id = saved.yt1 || null;
+  let yt2Id = saved.yt2 || null;
+
+  const rollbackYouTube = async () => {
+    await cleanupUploads(
+      [yt1Id && { client: youtube, id: yt1Id }, yt2Id && { client: youtube2, id: yt2Id }].filter(Boolean)
+    );
+    yt1Id = null;
+    yt2Id = null;
+    try {
+      await saveState(video, { yt1: null, yt2: null, ig: null, fb: null });
+    } catch (e) {
+      console.error(`⚠️ Could not clear saved progress: ${e.message}`);
+    }
+  };
 
   try {
     const rawCaption = video.name.replace(/\.mp4$/i, "");
+
+    if (resuming) {
+      console.log(
+        `↩️ Resuming an interrupted run (YT1 ${yt1Id ? "done" : "pending"}, YT2 ${yt2Id ? "done" : "pending"}, ` +
+          `IG ${saved.ig ? "done" : "pending"}, FB ${saved.fb ? "done" : "pending"})`
+      );
+    }
 
     console.log("Downloading video locally for processing...");
     const fileStream = await drive.files.get({ fileId: video.id, alt: "media" }, { responseType: "stream" });
@@ -718,8 +778,8 @@ async function processVideo(video) {
         .on("error", reject);
     });
 
-    // ---- Safety pre-screen: caption keywords, then AI review of 4 sampled frames ----
-    if (SAFETY_ENABLED) {
+    // ---- Safety pre-screen (skipped when resuming: the video already passed it before being uploaded) ----
+    if (SAFETY_ENABLED && !resuming) {
       const badWord = findBlockedWord(rawCaption);
       if (badWord) return await flagVideo(video, `blocked word "${badWord}" in caption`);
 
@@ -739,44 +799,49 @@ async function processVideo(video) {
 
     const allMetadata = await generateAllMetadata(rawCaption, imagePath);
 
-    if (SAFETY_ENABLED) {
+    if (SAFETY_ENABLED && !resuming) {
       const text = [allMetadata.yt1, allMetadata.yt2, allMetadata.meta].map((m) => `${m.title} ${m.description}`).join(" ");
       const badWord = findBlockedWord(text);
       if (badWord) return await flagVideo(video, `blocked word "${badWord}" in generated title/description`);
     }
 
-    const publishAt = nextPublishDate();
-
-    // One upload at a time: two parallel uploads roughly double peak memory, which crashes a 512 MB instance
-    console.log(`Uploading to YouTube channel 1 (publish at ${publishAt.toISOString()})...`);
-    try {
-      const r1 = await insertVideo(youtube, allMetadata.yt1, videoPath, publishAt);
-      uploads.push({ client: youtube, id: r1.data.id });
-      logMem("after YouTube upload 1");
-
-      console.log("Uploading to YouTube channel 2...");
-      const r2 = await insertVideo(youtube2, allMetadata.yt2, videoPath, publishAt);
-      uploads.push({ client: youtube2, id: r2.data.id });
-      logMem("after YouTube upload 2");
-    } catch (err) {
-      console.error(`❌ YouTube upload failed: ${describeError(err)}`);
-      // Roll back whatever was already uploaded so a retry doesn't create a duplicate
-      await cleanupUploads(uploads);
-      uploads.length = 0;
-      throw err;
+    // ---- YouTube: one channel at a time; each upload is recorded on the Drive file immediately ----
+    if (yt1Id && yt2Id) {
+      console.log("Both YouTube uploads already exist - skipping upload.");
+    } else {
+      const publishAt = nextPublishDate();
+      try {
+        if (!yt1Id) {
+          console.log(`Uploading to YouTube channel 1 (publish at ${publishAt.toISOString()})...`);
+          const r1 = await insertVideo(youtube, allMetadata.yt1, videoPath, publishAt);
+          yt1Id = r1.data.id;
+          await saveState(video, { yt1: yt1Id }); // if this fails we roll back below, so nothing is orphaned
+          logMem("after YouTube upload 1");
+        }
+        if (!yt2Id) {
+          console.log("Uploading to YouTube channel 2...");
+          const r2 = await insertVideo(youtube2, allMetadata.yt2, videoPath, publishAt);
+          yt2Id = r2.data.id;
+          await saveState(video, { yt2: yt2Id });
+          logMem("after YouTube upload 2");
+        }
+      } catch (err) {
+        console.error(`❌ YouTube upload failed: ${describeError(err)}`);
+        await rollbackYouTube(); // remove whatever was uploaded so a retry starts clean
+        throw err;
+      }
     }
 
     console.log("Checking both channels for processing & copyright status...");
     const [check1, check2] = await Promise.all([
-      waitForProcessingAndCheck(uploads[0].id, youtube),
-      waitForProcessingAndCheck(uploads[1].id, youtube2),
+      waitForProcessingAndCheck(yt1Id, youtube),
+      waitForProcessingAndCheck(yt2Id, youtube2),
     ]);
 
     if (!check1.safe || !check2.safe) {
       const reason = !check1.safe ? check1.reason : check2.reason;
       console.log(`❌ YouTube rejected video on at least one channel. Reason: ${reason}`);
-      await cleanupUploads(uploads);
-      uploads.length = 0;
+      await rollbackYouTube();
 
       console.log("Moving file to Copyrighted Content folder...");
       const moved = await moveVideo(video, process.env.GOOGLE_DRIVE_COPYRIGHT_FOLDER_ID);
@@ -786,25 +851,34 @@ async function processVideo(video) {
       };
     }
 
-    // From here on the YouTube uploads are kept, so never roll them back.
-    committed = true;
     const warnings = [];
     if (!check1.verified || !check2.verified) {
       warnings.push("YouTube processing check timed out - verify copyright status in YouTube Studio.");
     }
 
-    // ---- Meta ----
+    // ---- Meta (skips anything already posted in an earlier run) ----
     let metaResults = [];
-    if (IG_ENABLED || FB_ENABLED) {
+    const done = video.appProperties || {};
+    if (IG_ENABLED || FB_ENABLED || done.ig || done.fb) {
       console.log("✅ Passed YouTube checks on both channels! Now pushing to Meta...");
-      metaResults = await uploadToMeta(video.id, allMetadata.meta);
+      metaResults = await uploadToMeta(video.id, allMetadata.meta, done, (key, id) => saveState(video, { [key]: id }));
     } else {
       console.log("ℹ️ Meta not configured/disabled - skipping IG & FB.");
     }
 
     console.log("Moving file to Uploaded folder...");
     const moved = await moveVideo(video, process.env.GOOGLE_DRIVE_UPLOADED_FOLDER_ID);
-    if (!moved) warnings.push("Could not move file to Uploaded folder - move it manually to avoid a duplicate upload.");
+    if (!moved) {
+      // Progress stays saved on the file, so the next run will NOT post it again - it only retries this move.
+      warnings.push("Could not move file to Uploaded folder - move it manually (it will not be re-posted).");
+    } else {
+      // Finished for good: clear the saved progress so the file can be re-queued deliberately later
+      try {
+        await saveState(video, { yt1: null, yt2: null, ig: null, fb: null });
+      } catch (e) {
+        /* harmless: the file is already in the Uploaded folder */
+      }
+    }
 
     const okTargets = ["YT1", "YT2", ...metaResults.filter((r) => r.ok).map((r) => (r.label === "Instagram" ? "IG" : "FB"))];
     const failedMeta = metaResults.filter((r) => !r.ok && !/not configured/.test(r.detail));
@@ -812,12 +886,9 @@ async function processVideo(video) {
 
     const prefix = warnings.length ? "⚠️" : "✅";
     let message = `${prefix} Uploaded to ${okTargets.join(", ")}: ${video.name}`;
+    if (resuming) message += "\n   - Resumed an interrupted run (nothing was posted twice).";
     if (warnings.length) message += `\n   - ${warnings.join("\n   - ")}`;
     return { status: "uploaded", message };
-  } catch (err) {
-    // Unexpected failure before we committed: don't leave orphaned scheduled videos behind
-    if (!committed && uploads.length) await cleanupUploads(uploads);
-    throw err;
   } finally {
     for (const p of [videoPath, imagePath, ...screenFrames]) {
       try {
