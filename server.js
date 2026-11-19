@@ -1,3 +1,34 @@
+/**
+ * Telegram -> Google Drive -> YouTube (2 channels) -> Instagram / Facebook Reels
+ *
+ * Requires Node 18+ (uses the built-in fetch).
+ *
+ * DEPENDENCIES (low-memory setup):
+ *   npm uninstall googleapis
+ *   npm install @googleapis/drive @googleapis/youtube google-auth-library
+ *   npm uninstall fluent-ffmpeg        (no longer used - ffmpeg is called directly to save memory)
+ *   On Render (512 MB) also set NODE_OPTIONS=--max-old-space-size=300 and MALLOC_ARENA_MAX=2
+ *
+ * REQUIRED .env
+ *   TELEGRAM_API_ID, TELEGRAM_API_HASH, TELEGRAM_STRING_SESSION
+ *   GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GOOGLE_REFRESH_TOKEN, GOOGLE_REFRESH_TOKEN_2
+ *   GEMINI_API_KEY
+ *   GOOGLE_DRIVE_FOLDER_ID, GOOGLE_DRIVE_UPLOADED_FOLDER_ID, GOOGLE_DRIVE_COPYRIGHT_FOLDER_ID
+ *   API_SECRET                      (protects /upload-youtube and /send-telegram)
+ *
+ * OPTIONAL .env
+ *   GOOGLE_CLIENT_ID_2, GOOGLE_CLIENT_SECRET_2   (separate Google Cloud project for channel 2 = separate quota;
+ *                                                  GOOGLE_REFRESH_TOKEN_2 must then be issued by that client)
+ *   META_ACCESS_TOKEN, IG_ACCOUNT_ID             (Instagram Reels)
+ *   FB_PAGE_ID, FB_PAGE_ACCESS_TOKEN             (Facebook Reels; falls back to META_ACCESS_TOKEN)
+ *   POST_TO_META=false                           (skip IG/FB entirely)
+ *   PUBLIC_BASE_URL                              (public URL of this server; falls back to RENDER_EXTERNAL_URL)
+ *   STREAM_SECRET                                (HMAC key for signed video URLs; falls back to API_SECRET)
+ *   PUBLISH_HOUR_IST=7                           (YouTube scheduled publish hour, IST, 0-23)
+ *   MAX_ATTEMPTS_PER_RUN=2                       (each YouTube upload costs ~1,600 quota units per channel)
+ *   GEMINI_MODELS=gemini-2.5-flash,gemini-3.5-flash,...   (fail-over order; see DEFAULT_GEMINI_MODELS)
+ */
+
 require("dotenv").config();
 const express = require("express");
 const crypto = require("crypto");
@@ -12,12 +43,11 @@ const { OAuth2Client } = require("google-auth-library");
 const { drive: googleDrive } = require("@googleapis/drive");
 const { youtube: googleYoutube } = require("@googleapis/youtube");
 const { GoogleGenerativeAI } = require("@google/generative-ai");
-const ffmpeg = require("fluent-ffmpeg");
 const ffmpegPath = require("ffmpeg-static");
 const ffprobePath = require("ffprobe-static").path;
-
-ffmpeg.setFfmpegPath(ffmpegPath);
-ffmpeg.setFfprobePath(ffprobePath);
+const { execFile } = require("child_process");
+const v8 = require("v8");
+const vm = require("vm");
 
 // ==========================================
 // 0. CONFIG & VALIDATION
@@ -196,6 +226,21 @@ function describeError(err) {
 function logMem(label) {
   const mb = Math.round(process.memoryUsage().rss / 1048576);
   console.log(`📈 Memory: ${mb} MB (${label})`);
+}
+
+// Lets us run garbage collection on demand (no --expose-gc flag needed)
+v8.setFlagsFromString("--expose_gc");
+const forceGc = vm.runInNewContext("gc");
+
+/** Frees everything a finished job no longer needs (frames, buffers, API responses) and logs the result. */
+function releaseMemory(label) {
+  const mb = () => Math.round(process.memoryUsage().rss / 1048576);
+  const before = mb();
+  try {
+    forceGc();
+    forceGc(); // second pass also clears objects that only became unreachable during the first
+  } catch (e) {}
+  console.log(`🧹 Memory released after ${label}: ${before} MB -> ${mb()} MB`);
 }
 
 function cleanText(s) {
@@ -387,15 +432,62 @@ function findBlockedWord(text) {
   return null;
 }
 
-function extractFrames(videoPath, baseName, timestamps) {
+// ---- Frame extraction: one ffmpeg call per frame, fast seek, 1 decoder thread ----
+// (The old fluent-ffmpeg .screenshots() decoded the whole video between the first and last frame and
+//  buffered it: ~270 MB for a 30 s reel, ~700 MB for a 90 s one. This stays around 50 MB for any length.)
+function run(cmd, args) {
   return new Promise((resolve, reject) => {
-    const files = [];
-    ffmpeg(videoPath)
-      .on("filenames", (names) => names.forEach((n) => files.push(path.join(TMP_DIR, n))))
-      .on("end", () => resolve(files))
-      .on("error", reject)
-      .screenshots({ timestamps, filename: `${baseName}_%i.jpg`, folder: TMP_DIR, size: "?x720" });
+    execFile(cmd, args, { maxBuffer: 1024 * 1024 }, (err, stdout, stderr) => {
+      if (err) {
+        const detail = String(stderr || err.message).trim().slice(-300);
+        return reject(new Error(`${path.basename(String(cmd))} failed: ${detail}`));
+      }
+      resolve(String(stdout));
+    });
   });
+}
+
+async function getDuration(videoPath) {
+  try {
+    const out = await run(ffprobePath, [
+      "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", videoPath,
+    ]);
+    const d = parseFloat(out);
+    return Number.isFinite(d) && d > 0 ? d : 0;
+  } catch (e) {
+    console.warn(`⚠️ Could not read video duration (${e.message}); using the first frame.`);
+    return 0;
+  }
+}
+
+/** Saves one JPEG frame (max 720 px tall) taken at `seconds`. Falls back to the first frame if the seek misses. */
+async function grabFrame(videoPath, seconds, outFile) {
+  const attempt = async (t) => {
+    await run(ffmpegPath, [
+      "-v", "error", "-nostdin", "-y", "-threads", "1",
+      "-ss", t.toFixed(2), "-i", videoPath,
+      "-frames:v", "1", "-vf", "scale=-2:min(720\\,ih)", "-q:v", "4", outFile,
+    ]);
+    return fs.existsSync(outFile) && fs.statSync(outFile).size > 0;
+  };
+  let ok = false;
+  try {
+    ok = await attempt(seconds);
+  } catch (e) {
+    ok = false;
+  }
+  if (!ok && seconds > 0) ok = await attempt(0);
+  if (!ok) throw new Error("Could not extract a frame from the video");
+}
+
+/** Extracts frames at the given fractions (0-1) of the duration. File paths are pushed into `into` as they are created. */
+async function extractFrames(videoPath, baseName, fractions, duration, into) {
+  for (let i = 0; i < fractions.length; i++) {
+    const out = path.join(TMP_DIR, `${baseName}_${i + 1}.jpg`);
+    into.push(out); // registered first, so it is cleaned up even if this frame fails
+    await grabFrame(videoPath, duration * fractions[i], out);
+  }
+  return into;
 }
 
 /**
@@ -770,13 +862,10 @@ async function processVideo(video) {
     });
 
     logMem("after Drive download");
+    const duration = await getDuration(videoPath);
     console.log("Extracting video frame for Gemini...");
-    await new Promise((resolve, reject) => {
-      ffmpeg(videoPath)
-        .screenshots({ timestamps: ["50%"], filename: path.basename(imagePath), folder: TMP_DIR, size: "?x720" })
-        .on("end", resolve)
-        .on("error", reject);
-    });
+    await grabFrame(videoPath, duration * 0.5, imagePath);
+    logMem("after frame extraction");
 
     // ---- Safety pre-screen (skipped when resuming: the video already passed it before being uploaded) ----
     if (SAFETY_ENABLED && !resuming) {
@@ -784,7 +873,7 @@ async function processVideo(video) {
       if (badWord) return await flagVideo(video, `blocked word "${badWord}" in caption`);
 
       console.log("Screening video against YouTube Community Guidelines...");
-      screenFrames = await extractFrames(videoPath, `${TEMP_PREFIX}${video.id}_s`, ["10%", "35%", "60%", "85%"]);
+      await extractFrames(videoPath, `${TEMP_PREFIX}${video.id}_s`, [0.1, 0.35, 0.6, 0.85], duration, screenFrames);
       const screen = await screenVideo(screenFrames, rawCaption);
       logMem("after safety screening");
       console.log(`Safety verdict: ${screen.verdict} [${screen.categories.join(", ") || "-"}] ${screen.reason}`);
@@ -895,6 +984,8 @@ async function processVideo(video) {
         if (fs.existsSync(p)) fs.unlinkSync(p);
       } catch (e) {}
     }
+    screenFrames = [];
+    releaseMemory("video");
   }
 }
 
@@ -1027,6 +1118,7 @@ async function handleTelegramMessage(event) {
     try {
       if (fs.existsSync(tgPath)) fs.unlinkSync(tgPath);
     } catch (e) {}
+    releaseMemory("Telegram download");
   }
 }
 
