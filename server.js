@@ -223,6 +223,12 @@ function describeError(err) {
   );
 }
 
+/** Log-safe error text. Never print the raw error object: Google errors carry the request body, including your refresh token. */
+function errText(err) {
+  const stack = String(err?.stack || "").split("\n").slice(0, 4).join("\n");
+  return `${describeError(err)}${stack ? "\n" + stack : ""}`;
+}
+
 function logMem(label) {
   const mb = Math.round(process.memoryUsage().rss / 1048576);
   console.log(`📈 Memory: ${mb} MB (${label})`);
@@ -1017,7 +1023,7 @@ async function runUploadPipeline() {
       }
       failureCounts.set(video.id, (failureCounts.get(video.id) || 0) + 1);
       const detail = describeError(err);
-      console.error(`Pipeline error for ${video.name}:`, err);
+      console.error(`Pipeline error for ${video.name}:`, errText(err));
       lines.push(`❌ ${video.name}: ${detail}`);
 
       if (isQuotaError(err) || isAuthError(err)) {
@@ -1047,7 +1053,7 @@ function startPipelineInBackground() {
     })
     .catch((err) => {
       lastRun = { ...lastRun, state: "error", finishedAt: new Date().toISOString(), result: describeError(err) };
-      console.error("Run crashed:", err);
+      console.error("Run crashed:", errText(err));
     })
     .finally(() => {
       pipelineRunning = false;
@@ -1113,7 +1119,7 @@ async function handleTelegramMessage(event) {
     currentJob = { progress: 100, status: "Saved to Drive!" };
   } catch (error) {
     currentJob = { progress: 100, status: "Error: Telegram Download Failed" };
-    console.error("Telegram Download Error:", error);
+    console.error("Telegram Download Error:", errText(error));
   } finally {
     try {
       if (fs.existsSync(tgPath)) fs.unlinkSync(tgPath);
@@ -1123,7 +1129,7 @@ async function handleTelegramMessage(event) {
 }
 
 client.addEventHandler(
-  (event) => handleTelegramMessage(event).catch((err) => console.error("Telegram handler error:", err)),
+  (event) => handleTelegramMessage(event).catch((err) => console.error("Telegram handler error:", errText(err))),
   new NewMessage({ chats: [TELEGRAM_BOT], incoming: true })
 );
 
@@ -1155,6 +1161,40 @@ app.get("/", (req, res) => res.sendFile(path.join(__dirname, "index.html")));
 app.get("/health", (req, res) => res.json({ ok: true, telegram: client.connected === true }));
 
 app.get("/upload-status", (req, res) => res.json(currentJob));
+
+async function checkGoogleToken(auth) {
+  try {
+    await auth.getAccessToken(); // forces a refresh; the token itself is never logged or returned
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, problem: describeError(e) };
+  }
+}
+
+async function checkMetaToken(token, id) {
+  try {
+    await graphGet(id, { fields: "id", access_token: token });
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, problem: describeError(e) };
+  }
+}
+
+// Tells you which logins are expired, so you can fix them before the nightly run (checks logins, not permissions)
+app.get(
+  "/auth-check",
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const off = { ok: null, problem: "not configured" };
+    const [g1, g2, ig, fb] = await Promise.all([
+      checkGoogleToken(oauth1),
+      checkGoogleToken(oauth2),
+      IG_ENABLED ? checkMetaToken(META_TOKEN, IG_ID) : off,
+      FB_ENABLED ? checkMetaToken(FB_TOKEN, FB_ID) : off,
+    ]);
+    res.json({ google_drive_and_youtube_channel1: g1, google_youtube_channel2: g2, instagram: ig, facebook: fb });
+  })
+);
 
 app.post(
   "/send-telegram",
@@ -1221,7 +1261,7 @@ app.get("/upload-youtube/status", requireAuth, (req, res) => {
 
 // Catch-all error handler (Express 4 doesn't catch async errors on its own)
 app.use((err, req, res, next) => {
-  console.error("Route error:", err);
+  console.error("Route error:", errText(err));
   if (res.headersSent) return next(err);
   res.status(500).send("Server error.");
 });
@@ -1229,8 +1269,8 @@ app.use((err, req, res, next) => {
 // ==========================================
 // 9. STARTUP
 // ==========================================
-process.on("unhandledRejection", (reason) => console.error("Unhandled rejection:", reason));
-process.on("uncaughtException", (err) => console.error("Uncaught exception:", err));
+process.on("unhandledRejection", (reason) => console.error("Unhandled rejection:", errText(reason)));
+process.on("uncaughtException", (err) => console.error("Uncaught exception:", errText(err)));
 
 cleanupStaleTempFiles();
 app.listen(PORT, () => {
