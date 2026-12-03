@@ -16,7 +16,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
-      BASE_URL: https://video-6zeq.onrender.com
+      BASE_URL: https://video-sagz.onrender.com/
       API_SECRET: ${{ secrets.API_SECRET }}   # Repo Settings > Secrets and variables > Actions
     steps:
       - name: Wake up the server
