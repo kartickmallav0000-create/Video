@@ -74,6 +74,7 @@ if (missingEnv.length) {
 
 const PORT = process.env.PORT || 3000;
 const API_SECRET = process.env.API_SECRET;
+const YOUTUBE_API_SECRET = (process.env.YOUTUBE_API_SECRET || "").trim();
 const STREAM_SECRET = process.env.STREAM_SECRET || API_SECRET;
 const PUBLIC_BASE_URL = (
   process.env.PUBLIC_BASE_URL ||
@@ -207,6 +208,13 @@ function safeEqual(a, b) {
 function requireAuth(req, res, next) {
   const provided = req.get("x-api-key") || req.query.key || "";
   if (provided && safeEqual(provided, API_SECRET)) return next();
+  res.status(401).json({ error: "Unauthorized" });
+}
+
+function requireYoutubeAuth(req, res, next) {
+  const expected = YOUTUBE_API_SECRET || API_SECRET;
+  const provided = req.get("x-youtube-key") || "";
+  if (provided && safeEqual(provided, expected)) return next();
   res.status(401).json({ error: "Unauthorized" });
 }
 
@@ -1591,13 +1599,13 @@ app.get(
   })
 );
 
-app.get("/youtube-download/config", (req, res) => {
+app.get("/youtube-download/config", requireYoutubeAuth, (req, res) => {
   res.json({ defaultChannel: normalizeYoutubeChannel(YT_DOWNLOAD_CHANNEL) });
 });
 
 app.post(
   "/youtube-download",
-  requireAuth,
+  requireYoutubeAuth,
   asyncHandler(async (req, res) => {
     const link = typeof req.body?.link === "string" ? req.body.link.trim() : "";
     if (!isYouTubeUrl(link)) {
@@ -1627,7 +1635,7 @@ app.post(
   })
 );
 
-app.get("/youtube-download/status", (req, res) => {
+app.get("/youtube-download/status", requireYoutubeAuth, (req, res) => {
   res.json(ytJob);
 });
 
@@ -1711,6 +1719,11 @@ cleanupStaleTempFiles();
 app.listen(PORT, () => {
   console.log(`Server is running at http://localhost:${PORT}`);
   console.log(`Meta: Instagram ${IG_ENABLED ? "on" : "off"}, Facebook ${FB_ENABLED ? "on" : "off"}`);
+  if (YOUTUBE_API_SECRET) {
+    console.log("YouTube downloader auth: separate YOUTUBE_API_SECRET enabled");
+  } else {
+    console.warn("⚠️ YOUTUBE_API_SECRET not set - YouTube downloader is falling back to API_SECRET.");
+  }
   logMem("startup");
   connectTelegram(); // connect at startup so the message handler works without hitting /send-telegram first
 });

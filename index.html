@@ -181,6 +181,7 @@
       font-size: 0.8125rem;
       color: var(--muted);
     }
+    .footer-actions { display: flex; gap: 1rem; flex-wrap: wrap; justify-content: flex-end; }
     .link-btn { padding: 0.25rem 0; border: 0; background: none; color: var(--muted); text-decoration: underline; }
     .link-btn:hover { color: var(--text); }
 
@@ -225,7 +226,10 @@
 
     <div class="footer">
       <span id="queueCount" hidden></span>
-      <button type="button" id="changeKey" class="link-btn">Change API key</button>
+      <div class="footer-actions">
+        <button type="button" id="changeKey" class="link-btn">Change API key</button>
+        <button type="button" id="changeYtKey" class="link-btn">Change YouTube key</button>
+      </div>
     </div>
   </main>
 
@@ -237,6 +241,7 @@
       var STALL_MS = 4 * 60 * 1000;   // give up if nothing changes for 4 minutes
       var MAX_POLL_FAILURES = 5;      // consecutive network failures before giving up
       var KEY_NAME = 'apiKey';
+      var YT_KEY_NAME = 'ytApiKey';
       var CHANNEL_KEY = 'ytChannel';
 
       var form = document.getElementById('saveForm');
@@ -254,8 +259,10 @@
       var resultLinks = document.getElementById('resultLinks');
       var queueCount = document.getElementById('queueCount');
       var changeKeyBtn = document.getElementById('changeKey');
+      var changeYtKeyBtn = document.getElementById('changeYtKey');
 
       var memoryKey = '';
+      var memoryYtKey = '';
       var pollTimer = null;
       var pollRun = 0;
 
@@ -298,7 +305,9 @@
           ytChannelSelect.value = saved;
           return;
         }
-        fetch('/youtube-download/config', { cache: 'no-store' })
+        var ytKey = getYtKey();
+        if (!ytKey) return;
+        fetch('/youtube-download/config', { cache: 'no-store', headers: { 'x-youtube-key': ytKey } })
           .then(function (r) { return r.ok ? r.json() : null; })
           .then(function (d) {
             if (d && (d.defaultChannel === '1' || d.defaultChannel === '2' || d.defaultChannel === 'both')) {
@@ -344,6 +353,23 @@
         var value = window.prompt('Enter your API key');
         value = value ? value.trim() : '';
         if (value) setKey(value);
+        return value;
+      }
+
+      function getYtKey() {
+        try { return localStorage.getItem(YT_KEY_NAME) || memoryYtKey; } catch (e) { return memoryYtKey; }
+      }
+      function setYtKey(value) {
+        memoryYtKey = value || '';
+        try {
+          if (value) localStorage.setItem(YT_KEY_NAME, value);
+          else localStorage.removeItem(YT_KEY_NAME);
+        } catch (e) { /* storage unavailable (private mode) - keep in memory only */ }
+      }
+      function askForYtKey() {
+        var value = window.prompt('Enter your YouTube API key');
+        value = value ? value.trim() : '';
+        if (value) setYtKey(value);
         return value;
       }
 
@@ -435,26 +461,30 @@
       }
 
       // ---------- Server calls ----------
-      function sendLink(endpoint, payload, key) {
+      function sendLink(endpoint, payload, headerName, key) {
+        var headers = { 'Content-Type': 'application/json' };
+        headers[headerName] = key;
         return fetch(endpoint, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'x-api-key': key },
+          headers: headers,
           body: JSON.stringify(payload)
         });
       }
 
-      function startPolling(mode) {
+      function startPolling(mode, ytKey) {
         stopPolling();
         var run = pollRun;
         var lastSignature = '';
         var lastChange = Date.now();
         var failures = 0;
         var statusEndpoint = mode === 'youtube' ? '/youtube-download/status' : '/upload-status';
+        var fetchOpts = { cache: 'no-store' };
+        if (mode === 'youtube' && ytKey) fetchOpts.headers = { 'x-youtube-key': ytKey };
 
         function tick() {
           if (run !== pollRun) return; // a newer job (or finish) cancelled this loop
 
-          fetch(statusEndpoint, { cache: 'no-store' })
+          fetch(statusEndpoint, fetchOpts)
             .then(function (r) { return r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status)); })
             .then(function (data) {
               if (run !== pollRun) return;
@@ -516,17 +546,21 @@
           return;
         }
 
-        var key = getKey() || askForKey();
+        var mode = isYouTubeLink(link) ? 'youtube' : 'instagram';
+        var isYt = mode === 'youtube';
+        var headerName = isYt ? 'x-youtube-key' : 'x-api-key';
+        var keyLabel = isYt ? 'A YouTube API key' : 'An API key';
+        var key = isYt ? (getYtKey() || askForYtKey()) : (getKey() || askForKey());
+
         if (!key) {
-          render(0, 'An API key is required.', 'error');
-          showError('An API key is required.');
+          render(0, keyLabel + ' is required.', 'error');
+          showError(keyLabel + ' is required.');
           showResultLinks([], '');
           return;
         }
 
-        var mode = isYouTubeLink(link) ? 'youtube' : 'instagram';
-        var endpoint = mode === 'youtube' ? '/youtube-download' : '/send-telegram';
-        var payload = mode === 'youtube' ? { link: link, channel: ytChannelSelect.value } : { link: link };
+        var endpoint = isYt ? '/youtube-download' : '/send-telegram';
+        var payload = isYt ? { link: link, channel: ytChannelSelect.value } : { link: link };
 
         stopPolling();
         showError('');
@@ -535,16 +569,18 @@
         render(5, 'Connecting to server...', 'working');
 
         try {
-          var response = await sendLink(endpoint, payload, key);
+          var response = await sendLink(endpoint, payload, headerName, key);
 
           if (response.status === 401) {          // wrong or missing key: ask once more
-            setKey('');
-            key = askForKey();
-            if (!key) return finish('error', 'An API key is required.', 0);
-            response = await sendLink(endpoint, payload, key);
+            if (isYt) setYtKey('');
+            else setKey('');
+            key = isYt ? askForYtKey() : askForKey();
+            if (!key) return finish('error', keyLabel + ' is required.', 0);
+            response = await sendLink(endpoint, payload, headerName, key);
             if (response.status === 401) {
-              setKey('');
-              return finish('error', 'That API key was not accepted.', 0);
+              if (isYt) setYtKey('');
+              else setKey('');
+              return finish('error', isYt ? 'That YouTube API key was not accepted.' : 'That API key was not accepted.', 0);
             }
           }
 
@@ -556,8 +592,8 @@
 
           input.value = '';
           updateLinkHint();
-          render(5, mode === 'youtube' ? 'Preparing YouTube download...' : 'Requesting video from bot...', 'working');
-          startPolling(mode);
+          render(5, isYt ? 'Preparing YouTube download...' : 'Requesting video from bot...', 'working');
+          startPolling(mode, isYt ? key : '');
         } catch (error) {
           finish('error', 'Network error. Check your connection and try again.', 0);
         }
@@ -567,6 +603,13 @@
         var key = askForKey();
         if (!key && getKey()) return;             // cancelled: keep the current key
         if (!key) setKey('');
+      });
+
+      changeYtKeyBtn.addEventListener('click', function () {
+        var key = askForYtKey();
+        if (!key && getYtKey()) return;           // cancelled: keep the current key
+        if (!key) setYtKey('');
+        else initChannel();
       });
 
       initChannel();
