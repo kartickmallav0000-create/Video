@@ -349,7 +349,7 @@
 
       function finish(state, text, percent, videoUrl, videoTitle) {
         stopPolling();
-        render(percent, text, state);
+        render(percent, state === 'error' ? 'Failed' : text, state);
         showError(state === 'error' ? text : '');
         showResultLink(state === 'success' ? videoUrl : '', videoTitle);
         setBusy(false);

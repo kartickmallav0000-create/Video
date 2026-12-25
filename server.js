@@ -1302,7 +1302,13 @@ function writeCookiesTempFile(jobId) {
 }
 
 function buildYtDlpCommonArgs(cookiesPath) {
-  const args = ["--no-playlist", "--no-warnings", "--encoding", "utf-8"];
+  const args = [
+    "--no-playlist",
+    "--encoding",
+    "utf-8",
+    "--js-runtimes",
+    `node:${process.execPath}`,
+  ];
   if (ffmpegPath) args.push("--ffmpeg-location", ffmpegPath);
   if (cookiesPath) args.push("--cookies", cookiesPath);
   if (YT_PROXY) args.push("--proxy", YT_PROXY);
@@ -1318,9 +1324,19 @@ function friendlyYtDlpError(raw) {
     return "This YouTube video is private, removed, or unavailable.";
   }
   if (/HTTP Error 403/i.test(text)) {
-    return "YouTube returned 403 Forbidden. Try again or add YOUTUBE_COOKIES in your environment variables.";
+    return "YouTube returned 403 Forbidden. Try refreshing YOUTUBE_COOKIES in your environment variables.";
   }
-  return text.trim().split("\n").slice(-2).join(" ").slice(0, 260) || "yt-dlp failed";
+  if (/Only images are available/i.test(text)) {
+    return "YouTube only returned preview images (no video streams). Refresh YOUTUBE_COOKIES or try running on your PC.";
+  }
+  const cleaned = text
+    .trim()
+    .split("\n")
+    .slice(-2)
+    .join(" ")
+    .replace(/^ERROR:\s*/i, "")
+    .slice(0, 260);
+  return cleaned || "yt-dlp failed";
 }
 
 function spawnYtDlp(binPath, args, onLine) {
@@ -1425,7 +1441,7 @@ async function runYouTubeCloneJob(link) {
     const downloadArgs = [
       ...buildYtDlpCommonArgs(cookiesPath),
       "-f",
-      "bv*[ext=mp4][vcodec^=avc1][height<=1080]+ba[ext=m4a]/b[ext=mp4][height<=1080]/bv*[height<=1080]+ba/b",
+      "bv*[ext=mp4][vcodec^=avc1][height<=1080]+ba[ext=m4a]/b[ext=mp4][height<=1080]/bv*[height<=1080]+ba/bv*+ba/b",
       "--merge-output-format",
       "mp4",
       "--newline",
