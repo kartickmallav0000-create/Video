@@ -129,7 +129,7 @@ const tempPath = (name, ext) => path.join(TMP_DIR, `${TEMP_PREFIX}${name}${ext}`
 
 // YouTube link downloader -> Private YouTube upload settings
 const YTDLP_BIN_DIR = path.join(TMP_DIR, "ytdlp_bin");
-const YT_DOWNLOAD_CHANNEL = String(process.env.YT_DOWNLOAD_CHANNEL || "1").toLowerCase().trim();
+const YT_DOWNLOAD_CHANNEL = String(process.env.YT_DOWNLOAD_CHANNEL || "2").toLowerCase().trim();
 const YT_COOKIES_RAW = process.env.YOUTUBE_COOKIES || "";
 const YT_PROXY = process.env.YOUTUBE_PROXY || "";
 
@@ -185,6 +185,7 @@ let ytJob = {
   title: "",
   videoId: "",
   videoUrl: "",
+  videoUrls: [],
   error: "",
 };
 
@@ -1188,9 +1189,17 @@ function isYouTubeUrl(value) {
   }
 }
 
-function getTargetYoutubeClients() {
-  if (YT_DOWNLOAD_CHANNEL === "2") return [{ label: "Channel 2", client: youtube2 }];
-  if (YT_DOWNLOAD_CHANNEL === "both") {
+function normalizeYoutubeChannel(value) {
+  const v = String(value || "").toLowerCase().trim();
+  if (v === "1" || v === "2" || v === "both") return v;
+  const fallback = String(YT_DOWNLOAD_CHANNEL || "2").toLowerCase().trim();
+  return fallback === "1" || fallback === "both" ? fallback : "2";
+}
+
+function getTargetYoutubeClients(channelChoice) {
+  const ch = normalizeYoutubeChannel(channelChoice);
+  if (ch === "2") return [{ label: "Channel 2", client: youtube2 }];
+  if (ch === "both") {
     return [
       { label: "Channel 1", client: youtube },
       { label: "Channel 2", client: youtube2 },
@@ -1412,9 +1421,10 @@ function insertPrivateVideo(ytClient, title, videoPath) {
   });
 }
 
-async function runYouTubeCloneJob(link) {
+async function runYouTubeCloneJob(link, channelChoice) {
   const jobId = `${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
   const videoPath = tempPath(`ytdl_${jobId}`, ".mp4");
+  const targets = getTargetYoutubeClients(channelChoice);
   let cookiesPath = null;
 
   try {
@@ -1426,6 +1436,7 @@ async function runYouTubeCloneJob(link) {
       title: "",
       videoId: "",
       videoUrl: "",
+      videoUrls: [],
       error: "",
     };
 
@@ -1474,7 +1485,6 @@ async function runYouTubeCloneJob(link) {
     }
     logMem("after YouTube link download");
 
-    const targets = getTargetYoutubeClients();
     const uploadedIds = [];
     const uploadedUrls = [];
 
@@ -1492,12 +1502,13 @@ async function runYouTubeCloneJob(link) {
       const id = res?.data?.id || "";
       if (!id) throw new Error(`YouTube upload to ${t.label} returned no video ID.`);
       uploadedIds.push(id);
-      uploadedUrls.push(`https://youtu.be/${id}`);
+      uploadedUrls.push({ label: t.label, url: `https://youtu.be/${id}` });
       logMem(`after private upload to ${t.label}`);
     }
 
-    const doneMsg = `Uploaded as Private: "${safeTitle}"`;
-    console.log(`✅ ${doneMsg} -> ${uploadedUrls.join(", ")}`);
+    const labels = targets.map((t) => t.label).join(" & ");
+    const doneMsg = `Uploaded as Private (${labels}): "${safeTitle}"`;
+    console.log(`✅ ${doneMsg} -> ${uploadedUrls.map((u) => u.url).join(", ")}`);
     ytJob = {
       running: false,
       state: "success",
@@ -1505,7 +1516,8 @@ async function runYouTubeCloneJob(link) {
       status: doneMsg,
       title: safeTitle,
       videoId: uploadedIds[0] || "",
-      videoUrl: uploadedUrls[0] || "",
+      videoUrl: uploadedUrls[0]?.url || "",
+      videoUrls: uploadedUrls,
       error: "",
     };
   } catch (err) {
@@ -1519,6 +1531,7 @@ async function runYouTubeCloneJob(link) {
       title: ytJob.title || "",
       videoId: "",
       videoUrl: "",
+      videoUrls: [],
       error: detail,
     };
   } finally {
@@ -1578,6 +1591,10 @@ app.get(
   })
 );
 
+app.get("/youtube-download/config", (req, res) => {
+  res.json({ defaultChannel: normalizeYoutubeChannel(YT_DOWNLOAD_CHANNEL) });
+});
+
 app.post(
   "/youtube-download",
   requireAuth,
@@ -1589,6 +1606,7 @@ app.post(
     if (ytJobRunning) {
       return res.status(409).send("⏳ Another YouTube download/upload is already running.");
     }
+    const channel = normalizeYoutubeChannel(req.body?.channel);
     ytJobRunning = true; // set synchronously so two requests cannot overlap
     ytJob = {
       running: true,
@@ -1598,13 +1616,14 @@ app.post(
       title: "",
       videoId: "",
       videoUrl: "",
+      videoUrls: [],
       error: "",
     };
-    runYouTubeCloneJob(link).catch((err) => {
+    runYouTubeCloneJob(link, channel).catch((err) => {
       console.error("Unhandled YouTube clone crash:", errText(err));
       ytJobRunning = false;
     });
-    res.status(202).json({ status: "started" });
+    res.status(202).json({ status: "started", channel });
   })
 );
 
