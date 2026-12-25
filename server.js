@@ -45,7 +45,7 @@ const { youtube: googleYoutube } = require("@googleapis/youtube");
 const { GoogleGenerativeAI } = require("@google/generative-ai");
 const ffmpegPath = require("ffmpeg-static");
 const ffprobePath = require("ffprobe-static").path;
-const { execFile } = require("child_process");
+const { execFile, spawn } = require("child_process");
 const v8 = require("v8");
 const vm = require("vm");
 
@@ -127,6 +127,12 @@ const TMP_DIR = os.tmpdir();
 const TEMP_PREFIX = "igpipe_";
 const tempPath = (name, ext) => path.join(TMP_DIR, `${TEMP_PREFIX}${name}${ext}`);
 
+// YouTube link downloader -> Private YouTube upload settings
+const YTDLP_BIN_DIR = path.join(TMP_DIR, "ytdlp_bin");
+const YT_DOWNLOAD_CHANNEL = String(process.env.YT_DOWNLOAD_CHANNEL || "1").toLowerCase().trim();
+const YT_COOKIES_RAW = process.env.YOUTUBE_COOKIES || "";
+const YT_PROXY = process.env.YOUTUBE_PROXY || "";
+
 // ==========================================
 // 1. CREDENTIALS & CLIENTS
 // ==========================================
@@ -168,6 +174,19 @@ const client = new TelegramClient(stringSession, apiId, apiHash, {
 
 // Global job state for frontend polling (Telegram -> Drive step)
 let currentJob = { progress: 0, status: "Idle" };
+
+// Global job state for frontend polling (YouTube link -> Download -> Private YouTube upload)
+let ytJobRunning = false;
+let ytJob = {
+  running: false,
+  state: "idle", // "idle" | "working" | "success" | "error"
+  progress: 0,
+  status: "Idle",
+  title: "",
+  videoId: "",
+  videoUrl: "",
+  error: "",
+};
 
 // In-memory failure tracking so one bad file can't block the queue forever
 const failureCounts = new Map();
@@ -1151,6 +1170,353 @@ async function connectTelegram() {
 }
 
 // ==========================================
+// 7b. YOUTUBE LINK -> DOWNLOAD -> PRIVATE UPLOAD
+// ==========================================
+function isYouTubeUrl(value) {
+  try {
+    const u = new URL(String(value || "").trim());
+    if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+    const host = u.hostname.toLowerCase().replace(/^www\./, "");
+    if (host === "youtu.be") return u.pathname.length > 1;
+    if (["youtube.com", "m.youtube.com", "music.youtube.com"].includes(host)) {
+      if (u.pathname === "/watch") return Boolean(u.searchParams.get("v"));
+      return /^\/(shorts|live|embed)\/[^/]+/i.test(u.pathname);
+    }
+    return false;
+  } catch (e) {
+    return false;
+  }
+}
+
+function getTargetYoutubeClients() {
+  if (YT_DOWNLOAD_CHANNEL === "2") return [{ label: "Channel 2", client: youtube2 }];
+  if (YT_DOWNLOAD_CHANNEL === "both") {
+    return [
+      { label: "Channel 1", client: youtube },
+      { label: "Channel 2", client: youtube2 },
+    ];
+  }
+  return [{ label: "Channel 1", client: youtube }];
+}
+
+function getYtDlpBinaryInfo() {
+  if (process.platform === "win32") {
+    return {
+      filename: "yt-dlp.exe",
+      url: "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe",
+    };
+  }
+  if (process.platform === "darwin") {
+    return {
+      filename: "yt-dlp_macos",
+      url: "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos",
+    };
+  }
+  return {
+    filename: "yt-dlp_linux",
+    url: "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux",
+  };
+}
+
+let ytDlpReadyPromise = null;
+
+async function ensureYtDlp() {
+  if (ytDlpReadyPromise) return ytDlpReadyPromise;
+  ytDlpReadyPromise = (async () => {
+    // 1. Explicit path from environment
+    if (process.env.YTDLP_PATH && fs.existsSync(process.env.YTDLP_PATH)) {
+      return process.env.YTDLP_PATH;
+    }
+
+    // 2. Globally installed yt-dlp on PATH
+    try {
+      await run("yt-dlp", ["--version"]);
+      return "yt-dlp";
+    } catch (e) {
+      // Not installed globally; download standalone binary below
+    }
+
+    // 3. Cached standalone binary inside temp dir (works on Windows & Linux without Python)
+    const { filename, url } = getYtDlpBinaryInfo();
+    fs.mkdirSync(YTDLP_BIN_DIR, { recursive: true });
+    const binPath = path.join(YTDLP_BIN_DIR, filename);
+    if (fs.existsSync(binPath) && fs.statSync(binPath).size > 0) {
+      return binPath;
+    }
+
+    ytJob = { ...ytJob, progress: 8, status: "Setting up YouTube downloader (first time)..." };
+    console.log(`⬇️ Downloading yt-dlp binary from ${url}...`);
+    const res = await fetch(url, { redirect: "follow" });
+    if (!res.ok || !res.body) {
+      throw new Error(`Could not download yt-dlp (HTTP ${res.status})`);
+    }
+
+    const tmpBin = `${binPath}.tmp`;
+    const dest = fs.createWriteStream(tmpBin);
+    const reader = res.body.getReader();
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!dest.write(Buffer.from(value))) {
+          await new Promise((resolve) => dest.once("drain", resolve));
+        }
+      }
+      await new Promise((resolve, reject) => {
+        dest.on("error", reject);
+        dest.end(resolve);
+      });
+      if (process.platform !== "win32") fs.chmodSync(tmpBin, 0o755);
+      fs.renameSync(tmpBin, binPath);
+    } catch (err) {
+      dest.destroy();
+      try {
+        if (fs.existsSync(tmpBin)) fs.unlinkSync(tmpBin);
+      } catch (e) {}
+      throw err;
+    }
+
+    console.log(`✅ yt-dlp ready at ${binPath}`);
+    return binPath;
+  })().catch((err) => {
+    ytDlpReadyPromise = null; // allow retry on next request
+    throw err;
+  });
+
+  return ytDlpReadyPromise;
+}
+
+function writeCookiesTempFile(jobId) {
+  if (!YT_COOKIES_RAW) return null;
+  let content = YT_COOKIES_RAW.trim();
+  // Support base64-encoded cookies.txt or raw Netscape cookies text
+  if (!content.includes("\t") && /^[A-Za-z0-9+/=\s]+$/.test(content)) {
+    try {
+      const decoded = Buffer.from(content.replace(/\s+/g, ""), "base64").toString("utf8");
+      if (decoded.includes("\t")) content = decoded;
+    } catch (e) {}
+  }
+  const cookiesPath = tempPath(`yt_cookies_${jobId}`, ".txt");
+  fs.writeFileSync(cookiesPath, content, "utf8");
+  return cookiesPath;
+}
+
+function buildYtDlpCommonArgs(cookiesPath) {
+  const args = ["--no-playlist", "--no-warnings", "--encoding", "utf-8"];
+  if (ffmpegPath) args.push("--ffmpeg-location", ffmpegPath);
+  if (cookiesPath) args.push("--cookies", cookiesPath);
+  if (YT_PROXY) args.push("--proxy", YT_PROXY);
+  return args;
+}
+
+function friendlyYtDlpError(raw) {
+  const text = String(raw || "");
+  if (/Sign in to confirm you.?re not a bot|LOGIN_REQUIRED/i.test(text)) {
+    return "YouTube blocked this download with a bot check. Add YOUTUBE_COOKIES (Netscape cookies.txt) in your environment variables.";
+  }
+  if (/Private video|Video unavailable|This video has been removed/i.test(text)) {
+    return "This YouTube video is private, removed, or unavailable.";
+  }
+  if (/HTTP Error 403/i.test(text)) {
+    return "YouTube returned 403 Forbidden. Try again or add YOUTUBE_COOKIES in your environment variables.";
+  }
+  return text.trim().split("\n").slice(-2).join(" ").slice(0, 260) || "yt-dlp failed";
+}
+
+function spawnYtDlp(binPath, args, onLine) {
+  return new Promise((resolve, reject) => {
+    const proc = spawn(binPath, args, { stdio: ["ignore", "pipe", "pipe"] });
+    let stdoutBuf = "";
+    let stderrTail = "";
+
+    proc.stdout.on("data", (chunk) => {
+      stdoutBuf += chunk.toString("utf8");
+      const lines = stdoutBuf.split(/\r?\n/);
+      stdoutBuf = lines.pop() || "";
+      for (const line of lines) {
+        if (onLine) onLine(line);
+      }
+    });
+
+    proc.stderr.on("data", (chunk) => {
+      stderrTail = (stderrTail + chunk.toString("utf8")).slice(-3000);
+    });
+
+    proc.on("error", (err) => reject(err));
+    proc.on("close", (code) => {
+      if (stdoutBuf && onLine) onLine(stdoutBuf);
+      if (code === 0) return resolve();
+      reject(new Error(friendlyYtDlpError(stderrTail || `yt-dlp exited with code ${code}`)));
+    });
+  });
+}
+
+async function fetchYouTubeTitle(binPath, url, cookiesPath) {
+  const args = [...buildYtDlpCommonArgs(cookiesPath), "--print", "%(title)s", "--skip-download", "--", url];
+  try {
+    const out = await new Promise((resolve, reject) => {
+      execFile(binPath, args, { maxBuffer: 1024 * 1024, encoding: "utf8" }, (err, stdout, stderr) => {
+        if (err) return reject(new Error(friendlyYtDlpError(stderr || err.message)));
+        resolve(String(stdout || "").trim());
+      });
+    });
+    const title = out.split(/\r?\n/).find((l) => l.trim());
+    if (title) return title.trim();
+  } catch (err) {
+    // Fall through to oEmbed for title lookup if needed, otherwise rethrow original download error later
+    console.warn(`⚠️ yt-dlp title lookup failed: ${err.message}`);
+  }
+
+  try {
+    const res = await fetch(`https://www.youtube.com/oembed?url=${encodeURIComponent(url)}&format=json`);
+    if (res.ok) {
+      const data = await res.json();
+      if (data && typeof data.title === "string" && data.title.trim()) return data.title.trim();
+    }
+  } catch (e) {}
+
+  return "";
+}
+
+function insertPrivateVideo(ytClient, title, videoPath) {
+  return ytClient.videos.insert({
+    part: "snippet,status",
+    requestBody: {
+      snippet: {
+        title: truncate(cleanText(title) || "YouTube Video", 100),
+        description: "",
+        categoryId: "22",
+      },
+      status: {
+        privacyStatus: "private", // strictly private (no publishAt)
+        selfDeclaredMadeForKids: false,
+      },
+    },
+    media: { body: fs.createReadStream(videoPath) },
+  });
+}
+
+async function runYouTubeCloneJob(link) {
+  const jobId = `${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
+  const videoPath = tempPath(`ytdl_${jobId}`, ".mp4");
+  let cookiesPath = null;
+
+  try {
+    ytJob = {
+      running: true,
+      state: "working",
+      progress: 5,
+      status: "Preparing YouTube downloader...",
+      title: "",
+      videoId: "",
+      videoUrl: "",
+      error: "",
+    };
+
+    const binPath = await ensureYtDlp();
+    cookiesPath = writeCookiesTempFile(jobId);
+
+    ytJob = { ...ytJob, progress: 12, status: "Reading YouTube video title..." };
+    const originalTitle = (await fetchYouTubeTitle(binPath, link, cookiesPath)) || "YouTube Video";
+    const safeTitle = truncate(cleanText(originalTitle) || "YouTube Video", 100);
+    ytJob = { ...ytJob, progress: 18, title: safeTitle, status: `Downloading: ${safeTitle}` };
+    console.log(`⬇️ Starting YouTube download: "${safeTitle}"`);
+
+    const downloadArgs = [
+      ...buildYtDlpCommonArgs(cookiesPath),
+      "-f",
+      "bv*[ext=mp4][vcodec^=avc1][height<=1080]+ba[ext=m4a]/b[ext=mp4][height<=1080]/bv*[height<=1080]+ba/b",
+      "--merge-output-format",
+      "mp4",
+      "--newline",
+      "--progress",
+      "-o",
+      videoPath,
+      "--",
+      link,
+    ];
+
+    let maxDownloadPct = 0;
+    await spawnYtDlp(binPath, downloadArgs, (line) => {
+      const m = line.match(/\[download\]\s+(\d+(?:\.\d+)?)%/);
+      if (m) {
+        const pct = Math.min(100, Number(m[1]));
+        if (pct > maxDownloadPct) maxDownloadPct = pct;
+        const overall = 18 + Math.round((pct / 100) * 44); // 18% -> 62%
+        ytJob = {
+          ...ytJob,
+          progress: Math.max(ytJob.progress, overall),
+          status: `Downloading video... ${Math.round(pct)}%`,
+        };
+      } else if (/\[Merger\]|\[ExtractAudio\]/i.test(line)) {
+        ytJob = { ...ytJob, progress: 65, status: "Merging video and audio..." };
+      }
+    });
+
+    if (!fs.existsSync(videoPath) || fs.statSync(videoPath).size === 0) {
+      throw new Error("Downloaded video file is empty or missing.");
+    }
+    logMem("after YouTube link download");
+
+    const targets = getTargetYoutubeClients();
+    const uploadedIds = [];
+    const uploadedUrls = [];
+
+    for (let i = 0; i < targets.length; i++) {
+      const t = targets[i];
+      const baseProgress = 70 + Math.round((i / targets.length) * 25);
+      ytJob = {
+        ...ytJob,
+        progress: baseProgress,
+        status: `Uploading to YouTube (${t.label}) as Private...`,
+      };
+      console.log(`⬆️ Uploading "${safeTitle}" to ${t.label} as Private...`);
+
+      const res = await insertPrivateVideo(t.client, safeTitle, videoPath);
+      const id = res?.data?.id || "";
+      if (!id) throw new Error(`YouTube upload to ${t.label} returned no video ID.`);
+      uploadedIds.push(id);
+      uploadedUrls.push(`https://youtu.be/${id}`);
+      logMem(`after private upload to ${t.label}`);
+    }
+
+    const doneMsg = `Uploaded as Private: "${safeTitle}"`;
+    console.log(`✅ ${doneMsg} -> ${uploadedUrls.join(", ")}`);
+    ytJob = {
+      running: false,
+      state: "success",
+      progress: 100,
+      status: doneMsg,
+      title: safeTitle,
+      videoId: uploadedIds[0] || "",
+      videoUrl: uploadedUrls[0] || "",
+      error: "",
+    };
+  } catch (err) {
+    const detail = describeError(err);
+    console.error("YouTube clone error:", errText(err));
+    ytJob = {
+      running: false,
+      state: "error",
+      progress: 100,
+      status: `Error: ${detail}`,
+      title: ytJob.title || "",
+      videoId: "",
+      videoUrl: "",
+      error: detail,
+    };
+  } finally {
+    ytJobRunning = false;
+    for (const p of [videoPath, cookiesPath]) {
+      try {
+        if (p && fs.existsSync(p)) fs.unlinkSync(p);
+      } catch (e) {}
+    }
+    releaseMemory("YouTube download/upload");
+  }
+}
+
+// ==========================================
 // 8. EXPRESS APP
 // ==========================================
 const app = express();
@@ -1195,6 +1561,40 @@ app.get(
     res.json({ google_drive_and_youtube_channel1: g1, google_youtube_channel2: g2, instagram: ig, facebook: fb });
   })
 );
+
+app.post(
+  "/youtube-download",
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const link = typeof req.body?.link === "string" ? req.body.link.trim() : "";
+    if (!isYouTubeUrl(link)) {
+      return res.status(400).send("❌ Please paste a valid YouTube video link.");
+    }
+    if (ytJobRunning) {
+      return res.status(409).send("⏳ Another YouTube download/upload is already running.");
+    }
+    ytJobRunning = true; // set synchronously so two requests cannot overlap
+    ytJob = {
+      running: true,
+      state: "working",
+      progress: 5,
+      status: "Starting YouTube download...",
+      title: "",
+      videoId: "",
+      videoUrl: "",
+      error: "",
+    };
+    runYouTubeCloneJob(link).catch((err) => {
+      console.error("Unhandled YouTube clone crash:", errText(err));
+      ytJobRunning = false;
+    });
+    res.status(202).json({ status: "started" });
+  })
+);
+
+app.get("/youtube-download/status", (req, res) => {
+  res.json(ytJob);
+});
 
 app.post(
   "/send-telegram",

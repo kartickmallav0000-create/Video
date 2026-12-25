@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="dark">
   <meta name="theme-color" content="#0f172a">
-  <title>Drive Video Pipeline</title>
+  <title>Video Pipeline</title>
   <style>
     *, *::before, *::after { box-sizing: border-box; }
     [hidden] { display: none !important; }
@@ -72,7 +72,7 @@
     input[type="url"] {
       width: 100%;
       padding: 0.75rem;
-      margin-bottom: 1.25rem;
+      margin-bottom: 0.5rem;
       border: 1px solid #475569;
       border-radius: 0.5rem;
       background: var(--field);
@@ -82,6 +82,23 @@
       outline: none;
       transition: border-color 0.15s, box-shadow 0.15s;
     }
+    .hint {
+      margin: 0 0 1.25rem;
+      font-size: 0.8125rem;
+      color: var(--muted);
+    }
+    .hint[data-mode="youtube"] { color: #f87171; }
+    .hint[data-mode="instagram"] { color: var(--cyan); }
+    .result-link {
+      display: inline-block;
+      margin-top: 0.75rem;
+      font-size: 0.875rem;
+      font-weight: 500;
+      color: #4ade80;
+      text-decoration: underline;
+      overflow-wrap: anywhere;
+    }
+    .result-link:hover { color: #86efac; }
     input[type="url"]::placeholder { color: #64748b; }
     input[type="url"]:focus { border-color: var(--violet); box-shadow: 0 0 0 1px var(--violet); }
     input[type="url"]:disabled { opacity: 0.6; }
@@ -160,12 +177,13 @@
 </head>
 <body>
   <main class="card">
-    <h1>Save video to Drive</h1>
+    <h1>Video Pipeline</h1>
 
     <form id="saveForm" novalidate>
-      <label for="videoLink">Instagram link</label>
-      <input type="url" id="videoLink" name="link" placeholder="Paste Instagram link here..."
+      <label for="videoLink">Instagram or YouTube link</label>
+      <input type="url" id="videoLink" name="link" placeholder="Paste Instagram or YouTube link here..."
              inputmode="url" autocomplete="off" autocapitalize="none" spellcheck="false" required>
+      <p id="linkHint" class="hint" data-mode="idle">Instagram &rarr; Save to Drive &middot; YouTube &rarr; Download &amp; upload as Private</p>
       <button type="submit" id="saveBtn" class="primary">Save video</button>
     </form>
 
@@ -179,6 +197,7 @@
         <div class="bar" id="bar"></div>
       </div>
       <p id="message" class="message" role="alert" hidden></p>
+      <a id="resultLink" class="result-link" href="#" target="_blank" rel="noopener noreferrer" hidden>Open uploaded private video</a>
     </section>
 
     <div class="footer">
@@ -198,6 +217,7 @@
 
       var form = document.getElementById('saveForm');
       var input = document.getElementById('videoLink');
+      var linkHint = document.getElementById('linkHint');
       var saveBtn = document.getElementById('saveBtn');
       var progress = document.getElementById('progress');
       var bar = document.getElementById('bar');
@@ -205,12 +225,57 @@
       var progressText = document.getElementById('progressText');
       var progressPercent = document.getElementById('progressPercent');
       var message = document.getElementById('message');
+      var resultLink = document.getElementById('resultLink');
       var queueCount = document.getElementById('queueCount');
       var changeKeyBtn = document.getElementById('changeKey');
 
       var memoryKey = '';
       var pollTimer = null;
       var pollRun = 0;
+
+      function isYouTubeLink(value) {
+        try {
+          var u = new URL(String(value || '').trim());
+          if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+          var host = u.hostname.toLowerCase().replace(/^www\./, '');
+          if (host === 'youtu.be') return u.pathname.length > 1;
+          if (host === 'youtube.com' || host === 'm.youtube.com' || host === 'music.youtube.com') {
+            if (u.pathname === '/watch') return Boolean(u.searchParams.get('v'));
+            return /^\/(shorts|live|embed)\/[^/]+/i.test(u.pathname);
+          }
+          return false;
+        } catch (e) {
+          return false;
+        }
+      }
+
+      function isInstagramLink(value) {
+        try {
+          var u = new URL(String(value || '').trim());
+          if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+          var host = u.hostname.toLowerCase().replace(/^www\./, '');
+          return host === 'instagram.com' || host === 'instagr.am';
+        } catch (e) {
+          return false;
+        }
+      }
+
+      function updateLinkHint() {
+        var val = input.value.trim();
+        if (isYouTubeLink(val)) {
+          linkHint.setAttribute('data-mode', 'youtube');
+          linkHint.textContent = 'YouTube link detected — will download & upload as Private';
+          if (!saveBtn.disabled) saveBtn.textContent = 'Download & upload private';
+        } else if (isInstagramLink(val)) {
+          linkHint.setAttribute('data-mode', 'instagram');
+          linkHint.textContent = 'Instagram link detected — will save to Drive';
+          if (!saveBtn.disabled) saveBtn.textContent = 'Save video';
+        } else {
+          linkHint.setAttribute('data-mode', 'idle');
+          linkHint.textContent = 'Instagram \u2192 Save to Drive \u00b7 YouTube \u2192 Download & upload as Private';
+          if (!saveBtn.disabled) saveBtn.textContent = 'Save video';
+        }
+      }
 
       // ---------- API key (stored locally; works even if storage is blocked) ----------
       function getKey() {
@@ -234,7 +299,11 @@
       function setBusy(busy) {
         saveBtn.disabled = busy;
         input.disabled = busy;
-        saveBtn.textContent = busy ? 'Working...' : 'Save video';
+        if (busy) {
+          saveBtn.textContent = 'Working...';
+        } else {
+          updateLinkHint();
+        }
       }
 
       function render(percent, text, state) {
@@ -267,10 +336,22 @@
         pollTimer = null;
       }
 
-      function finish(state, text, percent) {
+      function showResultLink(url, title) {
+        if (url && /^https:\/\//i.test(url)) {
+          resultLink.href = url;
+          resultLink.textContent = title ? 'Open private video: ' + title : 'Open uploaded private video';
+          resultLink.hidden = false;
+        } else {
+          resultLink.hidden = true;
+          resultLink.href = '#';
+        }
+      }
+
+      function finish(state, text, percent, videoUrl, videoTitle) {
         stopPolling();
         render(percent, text, state);
         showError(state === 'error' ? text : '');
+        showResultLink(state === 'success' ? videoUrl : '', videoTitle);
         setBusy(false);
         if (state === 'success') input.focus();
         loadQueueCount();
@@ -290,25 +371,26 @@
       }
 
       // ---------- Server calls ----------
-      function sendLink(link, key) {
-        return fetch('/send-telegram', {
+      function sendLink(endpoint, link, key) {
+        return fetch(endpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'x-api-key': key },
           body: JSON.stringify({ link: link })
         });
       }
 
-      function startPolling() {
+      function startPolling(mode) {
         stopPolling();
         var run = pollRun;
         var lastSignature = '';
         var lastChange = Date.now();
         var failures = 0;
+        var statusEndpoint = mode === 'youtube' ? '/youtube-download/status' : '/upload-status';
 
         function tick() {
           if (run !== pollRun) return; // a newer job (or finish) cancelled this loop
 
-          fetch('/upload-status', { cache: 'no-store' })
+          fetch(statusEndpoint, { cache: 'no-store' })
             .then(function (r) { return r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status)); })
             .then(function (data) {
               if (run !== pollRun) return;
@@ -316,17 +398,26 @@
 
               var percent = Number(data.progress) || 0;
               var status = String(data.status || '');
-              var signature = percent + '|' + status;
+              var signature = percent + '|' + status + '|' + (data.state || '');
               if (signature !== lastSignature) { lastSignature = signature; lastChange = Date.now(); }
 
-              // Check errors FIRST: the server reports failures with progress 100
-              if (/error/i.test(status)) return finish('error', status, percent);
-              if (percent >= 100) return finish('success', status || 'Saved to Drive!', 100);
+              if (mode === 'youtube') {
+                if (data.state === 'error') {
+                  return finish('error', status || data.error || 'YouTube upload failed.', percent);
+                }
+                if (data.state === 'success') {
+                  return finish('success', status || 'Uploaded as Private!', 100, data.videoUrl, data.title);
+                }
+              } else {
+                // Check errors FIRST: the server reports failures with progress 100
+                if (/error/i.test(status)) return finish('error', status, percent);
+                if (percent >= 100) return finish('success', status || 'Saved to Drive!', 100);
+              }
 
               render(percent, status || 'Working...', 'working');
 
               if (Date.now() - lastChange > STALL_MS) {
-                return finish('error', 'Timed out waiting for the bot. Check the link and try again.', percent);
+                return finish('error', 'Timed out waiting for the server. Check the link and try again.', percent);
               }
               pollTimer = setTimeout(tick, POLL_MS);
             })
@@ -334,13 +425,15 @@
               if (run !== pollRun) return;
               failures++;
               if (failures >= MAX_POLL_FAILURES) {
-                return finish('error', 'Lost connection to the server. Refresh the page to check the queue.', 0);
+                return finish('error', 'Lost connection to the server. Refresh the page to check the status.', 0);
               }
               pollTimer = setTimeout(tick, POLL_MS * 2);
             });
         }
         tick();
       }
+
+      input.addEventListener('input', updateLinkHint);
 
       // ---------- Submit ----------
       form.addEventListener('submit', async function (event) {
@@ -351,6 +444,7 @@
           progress.hidden = false;
           render(0, 'Enter a link that starts with http:// or https://', 'error');
           showError('Enter a link that starts with http:// or https://');
+          showResultLink('', '');
           input.focus();
           return;
         }
@@ -359,22 +453,27 @@
         if (!key) {
           render(0, 'An API key is required.', 'error');
           showError('An API key is required.');
+          showResultLink('', '');
           return;
         }
 
+        var mode = isYouTubeLink(link) ? 'youtube' : 'instagram';
+        var endpoint = mode === 'youtube' ? '/youtube-download' : '/send-telegram';
+
         stopPolling();
         showError('');
+        showResultLink('', '');
         setBusy(true);
         render(5, 'Connecting to server...', 'working');
 
         try {
-          var response = await sendLink(link, key);
+          var response = await sendLink(endpoint, link, key);
 
           if (response.status === 401) {          // wrong or missing key: ask once more
             setKey('');
             key = askForKey();
             if (!key) return finish('error', 'An API key is required.', 0);
-            response = await sendLink(link, key);
+            response = await sendLink(endpoint, link, key);
             if (response.status === 401) {
               setKey('');
               return finish('error', 'That API key was not accepted.', 0);
@@ -388,8 +487,9 @@
           }
 
           input.value = '';
-          render(5, 'Requesting video from bot...', 'working');
-          startPolling();
+          updateLinkHint();
+          render(5, mode === 'youtube' ? 'Preparing YouTube download...' : 'Requesting video from bot...', 'working');
+          startPolling(mode);
         } catch (error) {
           finish('error', 'Network error. Check your connection and try again.', 0);
         }
